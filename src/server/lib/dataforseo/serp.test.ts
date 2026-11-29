@@ -212,4 +212,21 @@ describe("rank check task queue", () => {
       },
     });
   });
+
+  // Real DataForSEO answer for "a1 closets" (CA, en), 29 Nov 2026: every organic item carries Google's redirect wrapper as
+  // domain/url, and the site only in breadcrumb. Before the fix every position was null.
+  it("matches the target through breadcrumb when Google wraps organic links (google.com/goto)", async () => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async () => Response.json({
+      status_code: 20000,
+      tasks: [{ id: "task-goto", status_code: 20000, cost: 0, path: ["v3", "serp", "google", "organic", "task_get", "advanced"],
+        result: [{ items: [
+          { type: "organic", rank_group: 1, rank_absolute: 1, domain: "google.com", url: "https://google.com/goto?url=CAESUQHE", breadcrumb: "https://a1closets.ca", website_name: "a1closets.ca" },
+          { type: "organic", rank_group: 2, rank_absolute: 2, domain: "google.com", url: "https://google.com/goto?url=CAESXQHE", breadcrumb: "https://a1-closets.myshopify.com", website_name: "myshopify.com" },
+        ] }] }],
+    })));
+    const hit = await fetchRankCheckTaskResult({ taskId: "task-goto", keywordId: "kw-a1", keyword: "a1 closets", targetDomain: "a1closets.ca" });
+    expect(hit).toMatchObject({ status: "completed", result: { position: 1, url: "https://a1closets.ca" } });
+    const miss = await fetchRankCheckTaskResult({ taskId: "task-goto", keywordId: "kw-x", keyword: "a1 closets", targetDomain: "google.com" });
+    expect(miss).toMatchObject({ status: "completed", result: { position: null } });
+  });
 });
