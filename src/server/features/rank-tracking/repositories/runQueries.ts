@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { InferInsertModel } from "drizzle-orm";
 import { db } from "@/db";
 import { rankCheckRuns, rankSnapshots } from "@/db/schema";
@@ -31,11 +31,27 @@ export async function tryCreateRun(data: {
   return Boolean(inserted[0]);
 }
 
+/**
+ * Patch a run. `billedFailureCostUsd` is ADDED to the run's total, not set
+ * (0 marks a run's total as known without changing it):
+ * each batch step reports the provider cost of its own billed failures
+ * (JOB-command-165), and the steps are single-attempt, so no batch is added
+ * twice.
+ */
 export async function updateRun(
   runId: string,
   data: Partial<InferInsertModel<typeof rankCheckRuns>>,
 ) {
-  await db.update(rankCheckRuns).set(data).where(eq(rankCheckRuns.id, runId));
+  const { billedFailureCostUsd, ...rest } = data;
+  const patch =
+    billedFailureCostUsd != null && billedFailureCostUsd >= 0
+      ? {
+          ...rest,
+          billedFailureCostUsd: sql`coalesce(${rankCheckRuns.billedFailureCostUsd}, 0) + ${billedFailureCostUsd}`,
+        }
+      : rest;
+  if (Object.keys(patch).length === 0) return;
+  await db.update(rankCheckRuns).set(patch).where(eq(rankCheckRuns.id, runId));
 }
 
 /**

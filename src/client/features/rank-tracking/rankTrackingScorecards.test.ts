@@ -9,7 +9,15 @@ function device(
   position: number | null,
   previousPosition: number | null,
 ): RankTrackingDeviceResult {
-  return { position, previousPosition, rankingUrl: null, serpFeatures: [] };
+  return {
+    position,
+    previousPosition,
+    rankingUrl: null,
+    serpFeatures: [],
+    state: "checked",
+    failureReason: null,
+    checkedAt: null,
+  };
 }
 
 function row(

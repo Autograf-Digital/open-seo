@@ -5,6 +5,7 @@ import type { ComparePeriod } from "@/types/schemas/rank-tracking";
 import type {
   RankTrackingDeviceResult,
   RankTrackingRow,
+  RankTrackingRunCoverage,
 } from "@/types/schemas/rank-tracking";
 
 type SnapshotRow = Awaited<
@@ -30,6 +31,7 @@ export async function getLatestResults(
     completedAt: string | null;
     status: "pending" | "running" | "completed" | "failed";
     errorMessage: string | null;
+    coverage: RankTrackingRunCoverage;
   } | null;
 }> {
   const days = PERIOD_DAYS[comparePeriod];
@@ -61,8 +63,11 @@ export async function getLatestResults(
     throw new AppError("INTERNAL_ERROR", "Rank tracking config not found");
   }
 
+  // A failed snapshot has no position, so it is never a comparison baseline
+  // (JOB-command-165).
   const previousPositions = new Map<string, number | null>();
   for (const snap of comparisonSnapshots) {
+    if (snap.state === "failed") continue;
     previousPositions.set(
       `${snap.trackingKeywordId}:${snap.device}`,
       snap.position,
@@ -88,6 +93,7 @@ export async function getLatestResults(
       );
     for (const snap of earliestSnapshots) {
       const key = `${snap.trackingKeywordId}:${snap.device}`;
+      if (snap.state === "failed") continue;
       if (!previousPositions.has(key)) {
         previousPositions.set(key, snap.position);
       }
@@ -129,7 +135,10 @@ export async function getLatestResults(
       ) ?? null,
     );
 
-    if (!latestStartedAt || snapshot.checkedAt > latestStartedAt) {
+    if (
+      snapshot.state !== "failed" &&
+      (!latestStartedAt || snapshot.checkedAt > latestStartedAt)
+    ) {
       latestStartedAt = snapshot.checkedAt;
     }
   }
@@ -145,8 +154,63 @@ export async function getLatestResults(
           completedAt: latestRun.completedAt,
           status: latestRun.status,
           errorMessage: latestRun.errorMessage,
+          coverage: runCoverage(latestRun, currentSnapshots),
         }
       : null,
+  };
+}
+
+type LatestRun = NonNullable<
+  Awaited<ReturnType<typeof RankTrackingRepository.getLatestRunForConfig>>
+>;
+
+/**
+ * The latest run's coverage. Failed keywords come from the run's own list
+ * and, for runs finalized without one, from that run's failed rows. A run is
+ * complete only when it says so, or (older runs) when it checked every
+ * keyword and nothing of it failed.
+ */
+function runCoverage(
+  run: Pick<LatestRun, "id" | "keywordsTotal" | "keywordsChecked"> &
+    Partial<
+      Pick<
+        LatestRun,
+        "failedKeywords" | "coverageComplete" | "billedFailureCostUsd"
+      >
+    >,
+  snapshots: SnapshotRow[],
+): RankTrackingRunCoverage {
+  const failed = new Map<
+    string,
+    RankTrackingRunCoverage["failedKeywords"][0]
+  >();
+  for (const item of run.failedKeywords ?? []) {
+    failed.set(`${item.trackingKeywordId}:${item.device}`, item);
+  }
+  for (const snap of snapshots) {
+    if (snap.runId !== run.id || snap.state !== "failed") continue;
+    const key = `${snap.trackingKeywordId}:${snap.device}`;
+    if (!failed.has(key)) {
+      failed.set(key, {
+        trackingKeywordId: snap.trackingKeywordId,
+        keyword: snap.keyword,
+        device: snap.device,
+        reason: snap.failureReason ?? "Rank check failed",
+      });
+    }
+  }
+  const failedKeywords = [...failed.values()];
+  const complete =
+    run.coverageComplete ??
+    (failedKeywords.length === 0 &&
+      run.keywordsTotal > 0 &&
+      run.keywordsChecked >= run.keywordsTotal);
+  return {
+    complete: complete && failedKeywords.length === 0,
+    keywordsTotal: run.keywordsTotal,
+    keywordsChecked: run.keywordsChecked,
+    failedKeywords,
+    billedFailureCostUsd: run.billedFailureCostUsd ?? null,
   };
 }
 
@@ -171,6 +235,9 @@ function createEmptyDeviceResult(
     previousPosition,
     rankingUrl: null,
     serpFeatures: [],
+    state: "not_checked",
+    failureReason: null,
+    checkedAt: null,
   };
 }
 
@@ -178,10 +245,18 @@ function toDeviceResult(
   snapshot: SnapshotRow,
   previousPosition: number | null,
 ): RankTrackingDeviceResult {
+  const failed = snapshot.state === "failed";
   return {
-    position: snapshot.position,
+    position: failed ? null : snapshot.position,
     previousPosition,
-    rankingUrl: snapshot.url,
-    serpFeatures: parseSerpFeatures(snapshot.serpFeatures),
+    rankingUrl: failed ? null : snapshot.url,
+    serpFeatures: failed ? [] : parseSerpFeatures(snapshot.serpFeatures),
+    // Rows from before JOB-command-165 have no state; only successful checks
+    // were stored then.
+    state: failed ? "failed" : "checked",
+    failureReason: failed
+      ? (snapshot.failureReason ?? "Rank check failed")
+      : null,
+    checkedAt: snapshot.checkedAt,
   };
 }

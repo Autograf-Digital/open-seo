@@ -9,6 +9,7 @@ import {
 } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 import { organization, user } from "./better-auth-schema";
+import type { RankCheckFailedKeyword } from "@/shared/rank-tracking";
 
 export const userOnboardingAnswers = sqliteTable(
   "user_onboarding_answers",
@@ -311,6 +312,15 @@ export const rankCheckRuns = sqliteTable(
       .notNull()
       .default(sql`(current_timestamp)`),
     completedAt: text("completed_at"),
+    // JOB-command-165. Null on runs finalized before these columns existed:
+    // their coverage and billed failures are unknown, not complete/zero.
+    failedKeywords: text("failed_keywords", { mode: "json" }).$type<
+      RankCheckFailedKeyword[]
+    >(),
+    coverageComplete: integer("coverage_complete", { mode: "boolean" }),
+    // DataForSEO's reported cost of keyword/device calls that failed but were
+    // still billed (the provider receipt, not an estimate).
+    billedFailureCostUsd: real("billed_failure_cost_usd"),
   },
   (table) => [
     index("rank_check_runs_config_idx").on(table.configId, table.startedAt),
@@ -341,6 +351,11 @@ export const rankSnapshots = sqliteTable(
     checkedAt: text("checked_at")
       .notNull()
       .default(sql`(current_timestamp)`),
+    // JOB-command-165: "failed" = the provider could not check this
+    // keyword/device (position is then unknown, NOT "not found"). Null on rows
+    // written before this column existed, which were all successful checks.
+    state: text("state", { enum: ["checked", "failed"] }),
+    failureReason: text("failure_reason"),
   },
   (table) => [
     // No standalone index on runId — the unique index below has it as its
