@@ -6,6 +6,7 @@ vi.mock("@/server/lib/runtime-env", () => ({
 
 import {
   fetchLiveSerp,
+  fetchRankCheckSerp,
   fetchRankCheckTaskResult,
   postRankCheckTasks,
 } from "@/server/lib/dataforseo/serp";
@@ -98,7 +99,6 @@ describe("rank check task queue", () => {
       locationCode: 2840,
       languageCode: "en",
       depth: 20,
-      targetDomain: "example.com",
     });
 
     expect(
@@ -109,18 +109,16 @@ describe("rank check task queue", () => {
       ),
     ).toEqual(["https://api.dataforseo.com/v3/serp/google/organic/task_post"]);
 
-    // Every posted task asks DataForSEO to stop crawling at the target's
-    // organic listing — that is what cuts the actual crawl cost for ranking
-    // domains without false "not ranking" stops on sitelinks/PAA mentions.
-    const stopCrawl = {
-      stop_crawl_on_match: [
-        { match_value: "example.com", match_type: "with_subdomains" },
-      ],
-      find_targets_in: ["organic"],
-    };
-    expect(
-      parseDataforseoRequestBody(fetchMock.mock.calls[0]?.[1]),
-    ).toMatchObject([stopCrawl, stopCrawl, stopCrawl]);
+    const payload = parseDataforseoRequestBody(fetchMock.mock.calls[0]?.[1]);
+    expect(payload).toMatchObject([
+      { tag: "kw-1:desktop", device: "desktop" },
+      { tag: "kw-1:mobile", device: "mobile" },
+      { tag: "kw-2:desktop", device: "desktop" },
+    ]);
+    for (const task of payload as object[]) {
+      expect(task).not.toHaveProperty("stop_crawl_on_match");
+      expect(task).not.toHaveProperty("find_targets_in");
+    }
     expect(result.data).toEqual([
       {
         keyword: "alpha",
@@ -213,20 +211,116 @@ describe("rank check task queue", () => {
     });
   });
 
-  // Real DataForSEO answer for "a1 closets" (CA, en), 29 Nov 2026: every organic item carries Google's redirect wrapper as
-  // domain/url, and the site only in breadcrumb. Before the fix every position was null.
-  it("matches the target through breadcrumb when Google wraps organic links (google.com/goto)", async () => {
-    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async () => Response.json({
-      status_code: 20000,
-      tasks: [{ id: "task-goto", status_code: 20000, cost: 0, path: ["v3", "serp", "google", "organic", "task_get", "advanced"],
-        result: [{ items: [
-          { type: "organic", rank_group: 1, rank_absolute: 1, domain: "google.com", url: "https://google.com/goto?url=CAESUQHE", breadcrumb: "https://a1closets.ca", website_name: "a1closets.ca" },
-          { type: "organic", rank_group: 2, rank_absolute: 2, domain: "google.com", url: "https://google.com/goto?url=CAESXQHE", breadcrumb: "https://a1-closets.myshopify.com", website_name: "myshopify.com" },
-        ] }] }],
-    })));
-    const hit = await fetchRankCheckTaskResult({ taskId: "task-goto", keywordId: "kw-a1", keyword: "a1 closets", targetDomain: "a1closets.ca" });
-    expect(hit).toMatchObject({ status: "completed", result: { position: 1, url: "https://a1closets.ca" } });
-    const miss = await fetchRankCheckTaskResult({ taskId: "task-goto", keywordId: "kw-x", keyword: "a1 closets", targetDomain: "google.com" });
-    expect(miss).toMatchObject({ status: "completed", result: { position: null } });
-  });
+  // Organic items checked into the 29 Nov 2026 A1 SERP fixture in 6d7d79ef.
+  const a1SerpItems = [
+    {
+      type: "organic",
+      rank_group: 1,
+      rank_absolute: 1,
+      domain: "google.com",
+      url: "https://google.com/goto?url=CAESUQHE",
+      breadcrumb: "https://a1closets.ca",
+      website_name: "a1closets.ca",
+    },
+    {
+      type: "organic",
+      rank_group: 2,
+      rank_absolute: 2,
+      domain: "google.com",
+      url: "https://google.com/goto?url=CAESXQHE",
+      breadcrumb: "https://a1-closets.myshopify.com",
+      website_name: "myshopify.com",
+    },
+  ];
+
+  it.each(["a1closets.ca", "www.a1closets.ca"])(
+    "returns a numeric position for the mobile Google rank check for %s",
+    async (targetDomain) => {
+      const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({
+          status_code: 20000,
+          tasks: [
+            {
+              status_code: 20000,
+              cost: 0,
+              path: ["v3", "serp", "google", "organic", "live", "advanced"],
+              result: [{ items: a1SerpItems }],
+            },
+          ],
+        }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      await expect(
+        fetchRankCheckSerp({
+          keyword: "a1 closets",
+          keywordId: "kw-a1",
+          locationCode: 2124,
+          languageCode: "en",
+          device: "mobile",
+          targetDomain,
+          depth: 40,
+        }),
+      ).resolves.toMatchObject({
+        data: { position: 1, url: "https://a1closets.ca" },
+      });
+      expect(fetchMock.mock.calls[0]?.[0]).toBe(
+        "https://api.dataforseo.com/v3/serp/google/organic/live/advanced",
+      );
+      const payload = parseDataforseoRequestBody(fetchMock.mock.calls[0]?.[1]);
+      expect(payload).toMatchObject([{ device: "mobile", os: "android" }]);
+      const [task] = payload as object[];
+      expect(task).not.toHaveProperty("stop_crawl_on_match");
+      expect(task).not.toHaveProperty("find_targets_in");
+    },
+  );
+
+  it.each([
+    ["a1closets.ca", 1],
+    ["www.a1closets.ca", 1],
+    ["google.com", null],
+  ])(
+    "matches the underlying site in the queued Google result for %s",
+    async (targetDomain, position) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>().mockResolvedValue(
+          Response.json({
+            status_code: 20000,
+            tasks: [
+              {
+                id: "task-goto",
+                status_code: 20000,
+                cost: 0,
+                path: [
+                  "v3",
+                  "serp",
+                  "google",
+                  "organic",
+                  "task_get",
+                  "advanced",
+                ],
+                result: [{ items: a1SerpItems }],
+              },
+            ],
+          }),
+        ),
+      );
+
+      await expect(
+        fetchRankCheckTaskResult({
+          taskId: "task-goto",
+          keywordId: "kw-a1",
+          keyword: "a1 closets",
+          targetDomain,
+        }),
+      ).resolves.toMatchObject({
+        status: "completed",
+        result: {
+          position,
+          url: position === null ? null : "https://a1closets.ca",
+        },
+      });
+    },
+  );
 });
