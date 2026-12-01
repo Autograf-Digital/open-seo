@@ -316,7 +316,6 @@ export async function runQueuedCheck(
             languageCode: ctx.languageCode,
             locationName: ctx.locationName,
             depth: ctx.serpDepth,
-            targetDomain: ctx.domain,
           }),
       );
     } catch (error) {
