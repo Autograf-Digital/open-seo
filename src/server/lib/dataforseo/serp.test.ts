@@ -11,12 +11,16 @@ import {
   postRankCheckTasks,
 } from "@/server/lib/dataforseo/serp";
 
-function parseDataforseoRequestBody(init: RequestInit | undefined): unknown {
+function parseDataforseoRequestBody(init: RequestInit | undefined): unknown[] {
   const body = init?.body;
   if (typeof body !== "string") {
     throw new Error("Expected DataForSEO request body to be a string");
   }
-  return JSON.parse(body) as unknown;
+  const payload: unknown = JSON.parse(body);
+  if (!Array.isArray(payload)) {
+    throw new Error("Expected a DataForSEO task array");
+  }
+  return payload;
 }
 
 describe("live SERP", () => {
@@ -115,7 +119,7 @@ describe("rank check task queue", () => {
       { tag: "kw-1:mobile", device: "mobile" },
       { tag: "kw-2:desktop", device: "desktop" },
     ]);
-    for (const task of payload as object[]) {
+    for (const task of payload) {
       expect(task).not.toHaveProperty("stop_crawl_on_match");
       expect(task).not.toHaveProperty("find_targets_in");
     }
@@ -269,7 +273,7 @@ describe("rank check task queue", () => {
       );
       const payload = parseDataforseoRequestBody(fetchMock.mock.calls[0]?.[1]);
       expect(payload).toMatchObject([{ device: "mobile", os: "android" }]);
-      const [task] = payload as object[];
+      const [task] = payload;
       expect(task).not.toHaveProperty("stop_crawl_on_match");
       expect(task).not.toHaveProperty("find_targets_in");
     },
