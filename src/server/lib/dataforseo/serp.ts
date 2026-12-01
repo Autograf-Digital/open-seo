@@ -128,7 +128,7 @@ function hostOf(value: string | null | undefined): string | null {
  * site is still in breadcrumb (and website_name), so it is read from there whenever
  * the domain is Google's own wrapper.
  */
-export function organicHost(item: SerpLiveItem): string | null {
+function organicHost(item: SerpLiveItem): string | null {
   const domain = item.domain?.toLowerCase().replace(/^www\./, "") ?? null;
   const wrapped =
     domain === "google.com" ||
