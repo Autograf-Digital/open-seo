@@ -255,8 +255,3 @@ export interface RankCheckFailedKeyword {
   device: "desktop" | "mobile";
   reason: string;
 }
-
-/** Per keyword/device outcome of a run. Rows written before JOB-command-165
- * have no state; only successful results were stored then, so null reads as
- * "checked". */
-export type RankSnapshotState = "checked" | "failed";
