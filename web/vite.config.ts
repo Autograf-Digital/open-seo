@@ -72,6 +72,10 @@ export default defineConfig(async ({ mode }) => {
         ],
       },
     },
+    preview: {
+      // TanStack prerenders via Vite preview. Keep the listener and fetch on IPv4.
+      host: "127.0.0.1",
+    },
     ssr: {
       resolve: {
         conditions: ["worker", "import", "module", "default"],

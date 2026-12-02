@@ -60,6 +60,18 @@ export function DeviceRankCell({
 }) {
   const { position, previousPosition } = result;
 
+  // The provider could not check it: unknown, never "lost" (JOB-command-165)
+  if (result.state === "failed") {
+    return (
+      <span
+        className="font-mono rounded px-1.5 py-0.5 text-xs font-semibold bg-base-200 text-base-content/60"
+        title={result.failureReason ?? "Rank check failed"}
+      >
+        failed
+      </span>
+    );
+  }
+
   // Nothing at all
   if (position === null && previousPosition === null) {
     return <span className="text-base-content/40">-</span>;

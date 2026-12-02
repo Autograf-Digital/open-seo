@@ -11,6 +11,7 @@ import type {
   RankCheckTaskInput,
 } from "@/server/lib/dataforseo";
 import { AppError } from "@/server/lib/errors";
+import { DataforseoChargedTaskError } from "@/server/lib/dataforseo/envelope";
 import type { RankTrackingConfig } from "@/types/schemas/rank-tracking";
 import { KEYWORDS_PER_BATCH } from "@/shared/rank-tracking";
 import { pgStep } from "@/server/workflows/pgStep";
@@ -38,7 +39,38 @@ function mapResultsToSnapshotRows(
     url: r.url,
     serpFeatures:
       r.serpFeatures.length > 0 ? JSON.stringify(r.serpFeatures) : null,
+    state: "checked" as const,
+    failureReason: null,
   }));
+}
+
+/** Most retries of one keyword/device inside a run (JOB-command-165). */
+export const MAX_IN_RUN_RETRIES = 2;
+
+/** DataForSEO's reported cost of a failed call it still billed, else 0. */
+function billedCostUsd(reason: unknown): number {
+  return reason instanceof DataforseoChargedTaskError &&
+    reason.billing.costUsd > 0
+    ? reason.billing.costUsd
+    : 0;
+}
+
+/**
+ * Retry only a provider-side failure DataForSEO did not bill. A billed failure
+ * is never retried here (that would pay for the same keyword twice), and
+ * anything that is ours (no credits, bad key, validation) would fail again.
+ */
+function isRetryable(reason: unknown): boolean {
+  return (
+    reason instanceof AppError &&
+    reason.code === "UPSTREAM_UNAVAILABLE" &&
+    billedCostUsd(reason) === 0
+  );
+}
+
+function failureMessage(reason: unknown): string {
+  const message = reason instanceof Error ? reason.message : String(reason);
+  return message.trim() || "Rank check failed";
 }
 
 interface CheckContext {
@@ -76,31 +108,48 @@ function expandToTaskInputs(
 // ---------------------------------------------------------------------------
 
 /**
- * Check keyword/device pairs against the live endpoint and persist snapshots.
- * Per-call failures are logged and skipped (the metered client already charged
- * or refused each call individually). Returns the snapshot count written.
+ * Check keyword/device pairs against the live endpoint and persist one row
+ * per attempted pair (JOB-command-165): a result as state=checked, and a call
+ * that still failed after at most MAX_IN_RUN_RETRIES unbilled retries as
+ * state=failed with the provider's reason, never as a missing row that later
+ * reads as "not ranked". The provider cost of billed failures is added to the
+ * run. This is the last attempt on both paths. Returns the checked count.
  */
 async function checkBatchLive(
   ctx: CheckContext,
   tasks: RankCheckTaskInput[],
 ): Promise<number> {
-  const settled = await Promise.allSettled(
-    tasks.map((task) =>
-      ctx.client.serp
-        .rankCheck({
-          keyword: task.keyword,
-          keywordId: task.keywordId,
-          locationCode: ctx.locationCode,
-          languageCode: ctx.languageCode,
-          locationName: ctx.locationName,
-          device: task.device,
-          targetDomain: ctx.domain,
-          depth: ctx.serpDepth,
-        })
-        .then((r) => ({ ...r, device: task.device })),
-    ),
-  );
+  const callOnce = (task: RankCheckTaskInput) =>
+    ctx.client.serp
+      .rankCheck({
+        keyword: task.keyword,
+        keywordId: task.keywordId,
+        locationCode: ctx.locationCode,
+        languageCode: ctx.languageCode,
+        locationName: ctx.locationName,
+        device: task.device,
+        targetDomain: ctx.domain,
+        depth: ctx.serpDepth,
+      })
+      .then((r) => ({ ...r, device: task.device }));
+  const callWithRetry = async (
+    task: RankCheckTaskInput,
+  ): Promise<RankCheckResultWithDevice> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await callOnce(task);
+      } catch (reason) {
+        if (attempt >= MAX_IN_RUN_RETRIES || !isRetryable(reason)) throw reason;
+        console.warn(
+          `[rank-check] ${ctx.runId} retry ${attempt + 1}/${MAX_IN_RUN_RETRIES} keyword="${task.keyword}" device=${task.device}`,
+        );
+      }
+    }
+  };
+  const settled = await Promise.allSettled(tasks.map(callWithRetry));
   const results: RankCheckResultWithDevice[] = [];
+  const failures: Array<{ task: RankCheckTaskInput; reason: string }> = [];
+  let billedFailureCostUsd = 0;
   let firstError: string | null = null;
   settled.forEach((outcome, index) => {
     if (outcome.status === "fulfilled") {
@@ -109,13 +158,15 @@ async function checkBatchLive(
     }
     const reason: unknown = outcome.reason;
     const code = reason instanceof AppError ? reason.code : "UNKNOWN";
-    const message = reason instanceof Error ? reason.message : String(reason);
+    const message = failureMessage(reason);
     firstError ??= message;
+    billedFailureCostUsd += billedCostUsd(reason);
+    const task = tasks[index];
+    failures.push({ task, reason: message });
     // DataForSEO erring on its own side is a provider flake, not our bug: the
-    // keyword just misses this run and finalize reports it to the user. Every
+    // keyword is stored as failed and finalize names it on the run. Every
     // other rejection (no credits, bad API key) is ours and stays at error.
     const log = code === "UPSTREAM_UNAVAILABLE" ? console.warn : console.error;
-    const task = tasks[index];
     log(
       `[rank-check] ${ctx.runId} live call failed (${code}) keyword="${task.keyword}" device=${task.device}: ${message}`,
     );
@@ -123,10 +174,27 @@ async function checkBatchLive(
   if (firstError) {
     await RankTrackingRepository.setRunErrorIfEmpty(ctx.runId, firstError);
   }
-  if (results.length > 0) {
-    await RankTrackingRepository.insertSnapshots(
-      mapResultsToSnapshotRows(ctx.runId, results),
-    );
+  const rows = [
+    ...mapResultsToSnapshotRows(ctx.runId, results),
+    ...failures.map(({ task, reason }) => ({
+      runId: ctx.runId,
+      trackingKeywordId: task.keywordId,
+      keyword: task.keyword,
+      device: task.device,
+      position: null,
+      url: null,
+      serpFeatures: null,
+      state: "failed" as const,
+      failureReason: reason.slice(0, 1000),
+    })),
+  ];
+  if (rows.length > 0) {
+    await RankTrackingRepository.insertSnapshots(rows);
+  }
+  if (billedFailureCostUsd > 0) {
+    await RankTrackingRepository.updateRun(ctx.runId, {
+      billedFailureCostUsd,
+    });
   }
   return results.length;
 }
@@ -261,7 +329,11 @@ async function collectQueuedRound(
       ctx.runId,
     );
     await RankTrackingRepository.updateRun(ctx.runId, {
-      keywordsChecked: new Set(snapshots.map((s) => s.trackingKeywordId)).size,
+      keywordsChecked: new Set(
+        snapshots
+          .filter((s) => s.state !== "failed")
+          .map((s) => s.trackingKeywordId),
+      ).size,
     });
   }
 
