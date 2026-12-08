@@ -344,6 +344,13 @@
       "when": 1796148194054,
       "tag": "0048_rank_failed_keywords",
       "breakpoints": true
+    },
+    {
+      "idx": 49,
+      "version": "6",
+      "when": 1796712005303,
+      "tag": "0049_rank_check_settlements",
+      "breakpoints": true
     }
   ]
 }

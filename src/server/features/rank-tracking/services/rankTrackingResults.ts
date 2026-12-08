@@ -175,7 +175,12 @@ function runCoverage(
     Partial<
       Pick<
         LatestRun,
-        "failedKeywords" | "coverageComplete" | "billedFailureCostUsd"
+        | "status"
+        | "failedKeywords"
+        | "coverageComplete"
+        | "billedFailureCostUsd"
+        | "providerCostUsd"
+        | "providerCalls"
       >
     >,
   snapshots: SnapshotRow[],
@@ -211,6 +216,29 @@ function runCoverage(
     keywordsChecked: run.keywordsChecked,
     failedKeywords,
     billedFailureCostUsd: run.billedFailureCostUsd ?? null,
+    receipt: runReceipt(run),
+  };
+}
+
+/**
+ * The run's DataForSEO receipt (JOB-command-165), set from its settlement
+ * records. Null for runs that recorded none (older runs). `final` is true
+ * once the run has finished, so a reader settles only a final receipt.
+ */
+function runReceipt(
+  run: Partial<
+    Pick<
+      LatestRun,
+      "status" | "providerCostUsd" | "providerCalls" | "billedFailureCostUsd"
+    >
+  >,
+): RankTrackingRunCoverage["receipt"] {
+  if (run.providerCostUsd == null || run.providerCalls == null) return null;
+  return {
+    costUsd: run.providerCostUsd,
+    calls: run.providerCalls,
+    billedFailureCostUsd: run.billedFailureCostUsd ?? 0,
+    final: run.status === "completed" || run.status === "failed",
   };
 }
 
@@ -257,6 +285,8 @@ function toDeviceResult(
     failureReason: failed
       ? (snapshot.failureReason ?? "Rank check failed")
       : null,
-    checkedAt: snapshot.checkedAt,
+    // A failed row's timestamp is when the attempt was stored, not a check
+    // (JOB-command-165): nothing was checked, so there is no check time.
+    checkedAt: failed ? null : snapshot.checkedAt,
   };
 }

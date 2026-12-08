@@ -314,6 +314,10 @@ export const rankCheckRuns = pgTable(
     // DataForSEO's reported cost of keyword/device calls that failed but were
     // still billed (the provider receipt, not an estimate).
     billedFailureCostUsd: real("billed_failure_cost_usd"),
+    // The run's DataForSEO receipt (JOB-command-165), set from
+    // rank_check_settlements, never added to.
+    providerCostUsd: real("provider_cost_usd"),
+    providerCalls: integer("provider_calls"),
   },
   (table) => [
     index("rank_check_runs_config_idx").on(table.configId, table.startedAt),
@@ -322,6 +326,35 @@ export const rankCheckRuns = pgTable(
       .on(table.configId)
       .where(sql`${table.status} IN ('pending', 'running')`),
   ],
+);
+
+// One row per metered DataForSEO call of a rank check run (JOB-command-165);
+// see the SQLite schema for the state machine.
+export const rankCheckSettlements = pgTable(
+  "rank_check_settlements",
+  {
+    key: text("key").primaryKey(),
+    runId: text("run_id")
+      .notNull()
+      .references(() => rankCheckRuns.id, { onDelete: "cascade" }),
+    costUsd: real("cost_usd").notNull(),
+    billedFailure: boolean("billed_failure").notNull().default(false),
+    totalCostCredits: integer("total_cost_credits").notNull().default(0),
+    monthlyCredits: integer("monthly_credits").notNull().default(0),
+    topupCredits: integer("topup_credits").notNull().default(0),
+    monthlyState: text("monthly_state", {
+      enum: ["none", "pending", "attempting", "done", "unconfirmed"],
+    })
+      .notNull()
+      .default("none"),
+    topupState: text("topup_state", {
+      enum: ["none", "pending", "attempting", "done", "unconfirmed"],
+    })
+      .notNull()
+      .default("none"),
+    createdAt: timestampColumn("created_at").notNull().default(isoNow),
+  },
+  (table) => [index("rank_check_settlements_run_idx").on(table.runId)],
 );
 
 // One row per keyword per device per check run

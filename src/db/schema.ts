@@ -86,6 +86,7 @@ export const {
   rankTrackingConfigs,
   rankTrackingKeywords,
   rankCheckRuns,
+  rankCheckSettlements,
   rankSnapshots,
   organizationActivationState,
   projectActivationState,

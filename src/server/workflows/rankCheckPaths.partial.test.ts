@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   setRunErrorIfEmpty: vi.fn(),
   updateRun: vi.fn(),
   getSnapshotsForRun: vi.fn(),
+  refreshRunReceipt: vi.fn(),
 }));
 
 vi.mock("cloudflare:workers", () => ({}));
@@ -130,16 +131,26 @@ describe("JOB-command-165: partial live rank run persistence (12 Oct A1 shape)",
     for (const row of checkedNotRanked) expect(row.state).toBe("checked");
   });
 
-  it("records the provider-reported cost of billed failed keywords on the run", async () => {
-    await runA1LiveCheck();
-    const billedFailureUsd = mocks.updateRun.mock.calls
-      .map(
-        (call) =>
-          // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- updateRun's second argument is the run patch
-          (call[1] as { billedFailureCostUsd?: number }).billedFailureCostUsd ??
-          0,
-      )
-      .reduce((sum, value) => sum + value, 0);
-    expect(billedFailureUsd).toBeCloseTo(4 * 0.002, 6);
+  it("settles every call, billed failed keywords included, under a stable per-call key and refreshes the run receipt", async () => {
+    const { client } = await runA1LiveCheck();
+    const keys = client.serp.rankCheck.mock.calls.map(
+      (call) =>
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the rankCheck input carries the settlement ref
+        (call[0] as unknown as { rankCheckSettlement: { key: string } })
+          .rankCheckSettlement.key,
+    );
+    // One key per call, none reused: the 4 billed failures settle once each.
+    expect(new Set(keys).size).toBe(33);
+    expect(keys).toContain(
+      `run_a1_20261012:live-batch-0:${A1_FAILED_KEYWORDS[0].id}:mobile:0`,
+    );
+    expect(mocks.refreshRunReceipt).toHaveBeenCalledWith("run_a1_20261012");
+    // The run's cost is never patched additively from a batch.
+    expect(
+      mocks.updateRun.mock.calls.some(
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- updateRun's second argument is the run patch
+        (call) => "billedFailureCostUsd" in (call[1] as object),
+      ),
+    ).toBe(false);
   });
 });

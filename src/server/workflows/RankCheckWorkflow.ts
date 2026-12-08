@@ -206,9 +206,10 @@ async function finalizeRankCheckRun(input: {
     errorMessage,
     failedKeywords,
     coverageComplete,
-    // Additive: 0 records "no billed failures beyond what batches reported".
-    billedFailureCostUsd: 0,
   });
+  // The run's DataForSEO receipt, set from its settlement records (a SET,
+  // not an increment, so a replayed finalize gives the same totals).
+  await RankTrackingRepository.refreshRunReceipt(input.runId);
 
   // Clear any previous skip reason on success. A failed run must not advance
   // lastCheckedAt — nothing was actually checked.
@@ -224,7 +225,7 @@ async function finalizeRankCheckRun(input: {
   // One-line summary per run so fallback rates are visible in Workers Logs.
   // Keys match the PostHog event properties for log/event correlation.
   const queueSummary = input.queueStats
-    ? ` queue_tasks=${input.queueStats.queueTasks} queue_collected=${input.queueStats.queueCollected} fallback_tasks=${input.queueStats.fallbackTasks} fallback_checked=${input.queueStats.fallbackChecked}`
+    ? ` queue_tasks=${input.queueStats.queueTasks} queue_collected=${input.queueStats.queueCollected} fallback_tasks=${input.queueStats.fallbackTasks} fallback_checked=${input.queueStats.fallbackChecked} not_retried=${input.queueStats.notRetried}`
     : "";
   // Error text can echo vendor/user content — keep it one line and bounded.
   const errorSummary = errorMessage
@@ -249,6 +250,7 @@ async function finalizeRankCheckRun(input: {
             queue_collected: input.queueStats.queueCollected,
             fallback_tasks: input.queueStats.fallbackTasks,
             fallback_checked: input.queueStats.fallbackChecked,
+            not_retried: input.queueStats.notRetried,
           }
         : {}),
     },

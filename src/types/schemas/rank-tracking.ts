@@ -56,6 +56,17 @@ export interface RankTrackingRunCoverage {
   }>;
   /** Provider cost of billed failed calls; null when not recorded. */
   billedFailureCostUsd: number | null;
+  /**
+   * The run's DataForSEO receipt from its settlement records: provider cost
+   * and calls, billed failures included. Null when the run recorded none.
+   * `final` once the run finished; before that it is a running total.
+   */
+  receipt: {
+    costUsd: number;
+    calls: number;
+    billedFailureCostUsd: number;
+    final: boolean;
+  } | null;
 }
 
 export interface RankTrackingRow {

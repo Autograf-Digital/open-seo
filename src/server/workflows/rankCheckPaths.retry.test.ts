@@ -1,7 +1,9 @@
 /**
  * JOB-command-165: the bounded in-run retry. Only a provider failure that
- * DataForSEO did not bill is retried, at most MAX_IN_RUN_RETRIES times; a
- * billed failure is never retried (it would be paid twice). Fixtures only.
+ * DataForSEO confirmed it did not bill (its receipt says cost 0) is retried,
+ * at most MAX_IN_RUN_RETRIES times. A billed failure, a timeout and an
+ * UPSTREAM_UNAVAILABLE without a receipt (possibly billed) are never retried:
+ * they are stored as failed with the reason. Fixtures only.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkflowStep } from "cloudflare:workers";
@@ -14,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   setRunErrorIfEmpty: vi.fn(),
   updateRun: vi.fn(),
   getSnapshotsForRun: vi.fn(),
+  refreshRunReceipt: vi.fn(),
 }));
 
 vi.mock("cloudflare:workers", () => ({}));
@@ -37,8 +40,28 @@ const ok = {
   url: "https://a1closets.ca/",
   serpFeatures: [],
 };
+// DataForSEO answered with the task error and its receipt: cost 0.
 const unbilled = () =>
-  new AppError("UPSTREAM_UNAVAILABLE", "Internal SE Server Error.");
+  new DataforseoChargedTaskError(
+    "Internal SE Server Error.",
+    { path: ["v3", "serp"], costUsd: 0 },
+    false,
+    "UPSTREAM_UNAVAILABLE",
+  );
+// No receipt: the request may have been accepted and billed.
+const timedOut = () => {
+  const error = new AppError(
+    "UPSTREAM_UNAVAILABLE",
+    "DataForSEO request timed out on /v3/serp/google/organic/live/advanced",
+  );
+  error.name = "DataForSEOTimeoutError";
+  return error;
+};
+const http5xx = () =>
+  new AppError(
+    "UPSTREAM_UNAVAILABLE",
+    "DataForSEO HTTP 502 on /v3/serp/google/organic/live/advanced",
+  );
 const billed = () =>
   new DataforseoChargedTaskError(
     "Internal SE Server Error.",
@@ -75,9 +98,10 @@ describe("JOB-command-165: bounded in-run retry", () => {
     mocks.insertSnapshots.mockResolvedValue(undefined);
     mocks.setRunErrorIfEmpty.mockResolvedValue(undefined);
     mocks.updateRun.mockResolvedValue(undefined);
+    mocks.refreshRunReceipt.mockResolvedValue(undefined);
   });
 
-  it("retries an unbilled provider failure and stores the result as checked", async () => {
+  it("retries a failure DataForSEO confirmed unbilled and stores the result as checked", async () => {
     const rankCheck = vi
       .fn()
       .mockRejectedValueOnce(unbilled())
@@ -86,6 +110,49 @@ describe("JOB-command-165: bounded in-run retry", () => {
     expect(rankCheck).toHaveBeenCalledTimes(2);
     expect(rows).toEqual([
       expect.objectContaining({ position: 3, state: "checked" }),
+    ]);
+    // Each attempt settles under its own stable key (run, step,
+    // keyword/device, attempt), so a replayed step finds the same records.
+    expect(
+      rankCheck.mock.calls.map(
+        (call) =>
+          // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the rankCheck input carries the settlement ref
+          (call[0] as { rankCheckSettlement: unknown }).rankCheckSettlement,
+      ),
+    ).toEqual([
+      { runId: "run_retry", key: "run_retry:live-batch-0:kw_retry:mobile:0" },
+      { runId: "run_retry", key: "run_retry:live-batch-0:kw_retry:mobile:1" },
+    ]);
+    expect(mocks.refreshRunReceipt).toHaveBeenCalledWith("run_retry");
+  });
+
+  it("CONTRACT: never retries a timeout that may already be billed; stores it failed with the reason", async () => {
+    const rankCheck = vi
+      .fn()
+      .mockRejectedValueOnce(timedOut())
+      .mockResolvedValueOnce(ok);
+    const rows = await run(rankCheck);
+    expect(rankCheck).toHaveBeenCalledTimes(1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ position: null, state: "failed" });
+    expect(String(rows[0].failureReason)).toContain(
+      "possibly billed by DataForSEO; not retried",
+    );
+  });
+
+  it("CONTRACT: never retries an UPSTREAM_UNAVAILABLE without a charged-task receipt", async () => {
+    const rankCheck = vi
+      .fn()
+      .mockRejectedValueOnce(http5xx())
+      .mockResolvedValueOnce(ok);
+    const rows = await run(rankCheck);
+    expect(rankCheck).toHaveBeenCalledTimes(1);
+    expect(rows).toEqual([
+      expect.objectContaining({
+        state: "failed",
+        failureReason:
+          "DataForSEO HTTP 502 on /v3/serp/google/organic/live/advanced (outcome unknown, possibly billed by DataForSEO; not retried)",
+      }),
     ]);
   });
 
@@ -100,22 +167,22 @@ describe("JOB-command-165: bounded in-run retry", () => {
         failureReason: "Internal SE Server Error.",
       }),
     ]);
+  });
+
+  it("never retries a billed failure; its cost reaches the run only through the settlement records", async () => {
+    const rankCheck = vi.fn().mockRejectedValue(billed());
+    const rows = await run(rankCheck);
+    expect(rankCheck).toHaveBeenCalledTimes(1);
+    expect(rows).toEqual([expect.objectContaining({ state: "failed" })]);
+    // No additive cost patch on the run: the receipt is re-derived (SET)
+    // from the settlement records, so a replay cannot add it twice.
     expect(
       mocks.updateRun.mock.calls.some(
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- updateRun's second argument is the run patch
         (call) => "billedFailureCostUsd" in (call[1] as object),
       ),
     ).toBe(false);
-  });
-
-  it("never retries a billed failure, and records its provider cost once", async () => {
-    const rankCheck = vi.fn().mockRejectedValue(billed());
-    const rows = await run(rankCheck);
-    expect(rankCheck).toHaveBeenCalledTimes(1);
-    expect(rows).toEqual([expect.objectContaining({ state: "failed" })]);
-    expect(mocks.updateRun).toHaveBeenCalledWith("run_retry", {
-      billedFailureCostUsd: 0.002,
-    });
+    expect(mocks.refreshRunReceipt).toHaveBeenCalledWith("run_retry");
   });
 
   it("does not retry a failure that is ours (no credits)", async () => {

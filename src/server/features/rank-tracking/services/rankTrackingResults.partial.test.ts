@@ -119,9 +119,11 @@ describe("JOB-command-165: tracker read after a partial run (12 Oct A1 shape)", 
     ).toMatchObject({ state: "checked" });
   });
 
-  it("every device result carries its own checkedAt; a never-checked device has none", async () => {
+  it("every checked device result carries its own checkedAt; a never-checked device has none", async () => {
     const { rows } = await getLatestResults("config_a1", "project_a1");
+    const failedIds = new Set(A1_FAILED_KEYWORDS.map((k) => k.id));
     for (const row of rows) {
+      if (failedIds.has(row.trackingKeywordId)) continue;
       expect(row.mobile).toMatchObject({ checkedAt: A1_RUN_CHECKED_AT });
       // The tracker checks mobile only; desktop was never checked this run.
       expect(row.desktop).toMatchObject({
@@ -129,6 +131,64 @@ describe("JOB-command-165: tracker read after a partial run (12 Oct A1 shape)", 
         state: "not_checked",
       });
     }
+  });
+
+  it("CONTRACT: a failed device result has no checkedAt; its stored-at time is not a fresh check", async () => {
+    const { rows } = await getLatestResults("config_a1", "project_a1");
+    for (const failed of A1_FAILED_KEYWORDS) {
+      const mobile = rows.find(
+        (row) => row.trackingKeywordId === failed.id,
+      )?.mobile;
+      expect(mobile).toMatchObject({ state: "failed", checkedAt: null });
+    }
+  });
+
+  it("the run exposes its final DataForSEO receipt from the settlement records", async () => {
+    mocks.getLatestRunForConfig.mockResolvedValue({
+      id: A1_RUN_ID,
+      status: "completed",
+      completedAt: A1_RUN_CHECKED_AT,
+      keywordsTotal: 33,
+      keywordsChecked: 29,
+      errorMessage: null,
+      billedFailureCostUsd: 0.008,
+      providerCostUsd: 0.066,
+      providerCalls: 33,
+    });
+    const { run } = await getLatestResults("config_a1", "project_a1");
+    expect(run?.coverage.receipt).toEqual({
+      costUsd: 0.066,
+      calls: 33,
+      billedFailureCostUsd: 0.008,
+      final: true,
+    });
+  });
+
+  it("a run still in progress reports a running (not final) receipt; an older run without records has none", async () => {
+    mocks.getLatestRunForConfig.mockResolvedValue({
+      id: A1_RUN_ID,
+      status: "running",
+      completedAt: null,
+      keywordsTotal: 33,
+      keywordsChecked: 10,
+      errorMessage: null,
+      providerCostUsd: 0.02,
+      providerCalls: 10,
+    });
+    expect(
+      (await getLatestResults("config_a1", "project_a1")).run?.coverage.receipt,
+    ).toMatchObject({ final: false, calls: 10 });
+    mocks.getLatestRunForConfig.mockResolvedValue({
+      id: A1_RUN_ID,
+      status: "completed",
+      completedAt: A1_RUN_CHECKED_AT,
+      keywordsTotal: 33,
+      keywordsChecked: 29,
+      errorMessage: null,
+    });
+    expect(
+      (await getLatestResults("config_a1", "project_a1")).run?.coverage.receipt,
+    ).toBeNull();
   });
 
   it("the run lists its failed keywords and reports coverage incomplete", async () => {

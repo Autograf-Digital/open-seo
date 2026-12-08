@@ -56,9 +56,16 @@ import {
   fetchLlmTopPages,
 } from "@/server/lib/dataforseo/ai";
 import { isHostedServerAuthMode } from "@/server/lib/runtime-env";
+import type { RankCheckSettlementRef } from "@/server/billing/rankCheckSettlement";
 import { AppError } from "@/server/lib/errors";
 
 export { mapDataforseoPathToCreditFeature };
+
+// Lazy: the settlement module reaches the database, which only rank check
+// runs need; every other client consumer keeps its import graph DB-free.
+function loadSettlement() {
+  return import("@/server/billing/rankCheckSettlement");
+}
 
 /**
  * Wraps a section fetcher with billing metering. Each entry on the client is
@@ -69,17 +76,27 @@ export { mapDataforseoPathToCreditFeature };
  * call by passing `creditFeature` in the input (e.g. an MCP tool attributing
  * spend to its own feature). The extra field is ignored by the fetchers, which
  * read named fields rather than spreading the input.
+ *
+ * A rank check run passes `rankCheckSettlement` (JOB-command-165): the call
+ * then settles through an idempotent settlement record keyed by it instead of
+ * a plain debit, and is recorded in the run's receipt in every mode.
  */
 function meter<I, T>(
   customer: BillingCustomerContext,
   fetcher: (input: I) => Promise<DataforseoApiResponse<T>>,
   defaultFeature?: CreditFeature,
-): (input: I & { creditFeature?: CreditFeature }) => Promise<T> {
+): (
+  input: I & {
+    creditFeature?: CreditFeature;
+    rankCheckSettlement?: RankCheckSettlementRef;
+  },
+) => Promise<T> {
   return (input) =>
     meterDataforseoCall(
       customer,
       () => fetcher(input),
       input.creditFeature ?? defaultFeature,
+      input.rankCheckSettlement,
     );
 }
 
@@ -151,11 +168,40 @@ async function meterDataforseoCall<T>(
   customer: BillingCustomerContext,
   execute: () => Promise<DataforseoApiResponse<T>>,
   creditFeature?: CreditFeature,
+  settlement?: RankCheckSettlementRef,
 ): Promise<T> {
   const isHostedMode = await isHostedServerAuthMode();
 
   if (!isHostedMode) {
-    const result = await execute();
+    if (!settlement) {
+      const result = await execute();
+      return result.data;
+    }
+    // No credits to debit, but the run's receipt still records the call.
+    let result: DataforseoApiResponse<T>;
+    try {
+      result = await execute();
+    } catch (error) {
+      if (error instanceof DataforseoChargedTaskError) {
+        await (
+          await loadSettlement()
+        ).settleRankCheckCall({
+          settlement,
+          billing: error.billing,
+          billedFailure: error.billing.costUsd > 0,
+          debit: null,
+        });
+      }
+      throw error;
+    }
+    await (
+      await loadSettlement()
+    ).settleRankCheckCall({
+      settlement,
+      billing: result.billing,
+      billedFailure: false,
+      debit: null,
+    });
     return result.data;
   }
 
@@ -178,26 +224,61 @@ async function meterDataforseoCall<T>(
       if (error.isInvalidField && error.billing.costUsd <= 0) {
         throw new AppError("VALIDATION_ERROR", error.message);
       }
-      await trackDataforseoCost({
+      await chargeDataforseoCost({
         customer,
         customerId: billingCustomer.id,
         billing: error.billing,
         monthlyRemaining,
         creditFeature,
+        settlement,
+        billedFailure: error.billing.costUsd > 0,
       });
     }
     throw error;
   }
 
-  await trackDataforseoCost({
+  await chargeDataforseoCost({
     customer,
     customerId: billingCustomer.id,
     billing: result.billing,
     monthlyRemaining,
     creditFeature,
+    settlement,
+    billedFailure: false,
   });
 
   return result.data;
+}
+
+/** Settle through the run's settlement record when there is one. */
+async function chargeDataforseoCost(args: {
+  customer: BillingCustomerContext;
+  customerId: string;
+  billing: DataforseoApiCallCost;
+  monthlyRemaining: number;
+  creditFeature?: CreditFeature;
+  settlement?: RankCheckSettlementRef;
+  billedFailure: boolean;
+}) {
+  if (!args.settlement) {
+    await trackDataforseoCost(args);
+    return;
+  }
+  await (
+    await loadSettlement()
+  ).settleRankCheckCall({
+    settlement: args.settlement,
+    billing: args.billing,
+    billedFailure: args.billedFailure,
+    debit: {
+      customer: args.customer,
+      customerId: args.customerId,
+      monthlyRemaining: args.monthlyRemaining,
+      creditFeature:
+        args.creditFeature ??
+        mapDataforseoPathToCreditFeature(args.billing.path),
+    },
+  });
 }
 
 async function trackDataforseoCost(args: {

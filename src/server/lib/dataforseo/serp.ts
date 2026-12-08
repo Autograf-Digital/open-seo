@@ -22,6 +22,12 @@ import { AppError } from "@/server/lib/errors";
 // replaces the shallow snapshot rather than extending it.
 export const SERP_ANALYSIS_DEPTH = 20;
 
+// Rank checks are billed per call, and a 5xx (or a timeout) does not prove
+// DataForSEO skipped the charge, so neither the live check nor the task post
+// is replayed by the HTTP layer (JOB-command-165). The workflow decides what
+// may be retried from the provider's own receipt.
+const NO_RETRY = { maxServerErrorRetries: 0 } as const;
+
 /** DataForSEO bills SERPs in pages of 10; depth outside 10-100 is rejected. */
 function clampSerpDepth(depth: number): number {
   return Math.min(100, Math.max(10, depth));
@@ -175,6 +181,7 @@ export async function fetchRankCheckSerp(input: {
         ...stopCrawlOnTarget(input.targetDomain),
       },
     ],
+    NO_RETRY,
   );
 
   // "No Search Results" (40501) is valid for obscure/new keywords — treat as an
@@ -209,6 +216,21 @@ export interface PostedRankCheckTask extends RankCheckTaskInput {
   taskId: string;
 }
 
+/**
+ * A task DataForSEO answered for but did not create. `costUsd` is that
+ * entry's own reported cost: 0 means DataForSEO confirmed it did not bill the
+ * task, so it may be re-run; anything else must not be (JOB-command-165).
+ */
+interface RejectedRankCheckTask extends RankCheckTaskInput {
+  costUsd: number;
+  message: string;
+}
+
+interface RankCheckTaskPostResult {
+  posted: PostedRankCheckTask[];
+  rejected: RejectedRankCheckTask[];
+}
+
 export async function postRankCheckTasks(input: {
   tasks: RankCheckTaskInput[];
   locationCode: number;
@@ -216,7 +238,7 @@ export async function postRankCheckTasks(input: {
   locationName?: string;
   depth: number;
   targetDomain: string;
-}): Promise<DataforseoApiResponse<PostedRankCheckTask[]>> {
+}): Promise<DataforseoApiResponse<RankCheckTaskPostResult>> {
   if (input.tasks.length === 0 || input.tasks.length > MAX_TASKS_PER_POST) {
     throw new AppError(
       "INTERNAL_ERROR",
@@ -247,6 +269,7 @@ export async function postRankCheckTasks(input: {
       // DataForSEO task id back to our keyword without relying on order.
       tag: `${task.keywordId}:${task.device}`,
     })),
+    NO_RETRY,
   );
 
   if (!response || response.status_code !== 20000) {
@@ -259,12 +282,14 @@ export async function postRankCheckTasks(input: {
   // One response entry per submitted task; accepted entries have status 20100
   // "Task Created" and their own cost (charged at post time). Cost is summed
   // over every entry — accepted or not — so anything DataForSEO charged is
-  // metered. Rejected entries get no posted task; the workflow falls back to
-  // the live endpoint for any keyword/device pair missing from the result.
+  // metered. Rejected entries get no posted task; they are returned with
+  // their own cost so the workflow re-runs only the ones DataForSEO did not
+  // bill. A pair missing from both lists is of unknown outcome.
   const byTag = new Map(
     input.tasks.map((task) => [`${task.keywordId}:${task.device}`, task]),
   );
   const posted: PostedRankCheckTask[] = [];
+  const rejected: RejectedRankCheckTask[] = [];
   let costUsd = 0;
   for (const entry of response.tasks ?? []) {
     costUsd += entry.cost ?? 0;
@@ -274,13 +299,22 @@ export async function postRankCheckTasks(input: {
       console.warn(
         `dataforseo.task_post.rejected-entry (${entry.status_code}): ${entry.status_message}`,
       );
+      if (task && typeof entry.cost === "number") {
+        rejected.push({
+          ...task,
+          costUsd: entry.cost,
+          message:
+            entry.status_message?.trim() ||
+            `DataForSEO rejected the task (${entry.status_code})`,
+        });
+      }
       continue;
     }
     posted.push({ ...task, taskId: entry.id });
   }
 
   return {
-    data: posted,
+    data: { posted, rejected },
     billing: {
       path: ["v3", "serp", "google", "organic", "task_post"],
       costUsd,
