@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- one schema module per dialect; schema-parity.test.ts compares them */
 import {
   sqliteTable,
   text,
@@ -9,6 +10,7 @@ import {
 } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 import { organization, user } from "./better-auth-schema";
+import type { RankCheckFailedKeyword } from "@/shared/rank-tracking";
 
 export const userOnboardingAnswers = sqliteTable(
   "user_onboarding_answers",
@@ -311,6 +313,20 @@ export const rankCheckRuns = sqliteTable(
       .notNull()
       .default(sql`(current_timestamp)`),
     completedAt: text("completed_at"),
+    // JOB-command-165. Null on runs finalized before these columns existed:
+    // their coverage and billed failures are unknown, not complete/zero.
+    failedKeywords: text("failed_keywords", { mode: "json" }).$type<
+      RankCheckFailedKeyword[]
+    >(),
+    coverageComplete: integer("coverage_complete", { mode: "boolean" }),
+    // DataForSEO's reported cost of keyword/device calls that failed but were
+    // still billed (the provider receipt, not an estimate).
+    billedFailureCostUsd: real("billed_failure_cost_usd"),
+    // The run's DataForSEO receipt (JOB-command-165): every provider call the
+    // run settled, set from rank_check_settlements (never added to), so a
+    // replayed settlement cannot count twice. Null until the run records one.
+    providerCostUsd: real("provider_cost_usd"),
+    providerCalls: integer("provider_calls"),
   },
   (table) => [
     index("rank_check_runs_config_idx").on(table.configId, table.startedAt),
@@ -319,6 +335,44 @@ export const rankCheckRuns = sqliteTable(
       .on(table.configId)
       .where(sql`${table.status} IN ('pending', 'running')`),
   ],
+);
+
+// One row per metered DataForSEO call of a rank check run (JOB-command-165).
+// Written BEFORE any credit debit, keyed by a stable settlement key (run id +
+// step + keyword/device or post batch), so a replayed or half-finished step
+// finds its record and never debits twice. Each balance has its own state:
+// none (nothing to debit), pending, attempting (a debit is in flight),
+// done, or unconfirmed (a debit's outcome is unknown; reconcile by key, never
+// re-debit).
+export const rankCheckSettlements = sqliteTable(
+  "rank_check_settlements",
+  {
+    key: text("key").primaryKey(),
+    runId: text("run_id")
+      .notNull()
+      .references(() => rankCheckRuns.id, { onDelete: "cascade" }),
+    costUsd: real("cost_usd").notNull(),
+    billedFailure: integer("billed_failure", { mode: "boolean" })
+      .notNull()
+      .default(false),
+    totalCostCredits: integer("total_cost_credits").notNull().default(0),
+    monthlyCredits: integer("monthly_credits").notNull().default(0),
+    topupCredits: integer("topup_credits").notNull().default(0),
+    monthlyState: text("monthly_state", {
+      enum: ["none", "pending", "attempting", "done", "unconfirmed"],
+    })
+      .notNull()
+      .default("none"),
+    topupState: text("topup_state", {
+      enum: ["none", "pending", "attempting", "done", "unconfirmed"],
+    })
+      .notNull()
+      .default("none"),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(current_timestamp)`),
+  },
+  (table) => [index("rank_check_settlements_run_idx").on(table.runId)],
 );
 
 // One row per keyword per device per check run
@@ -341,6 +395,11 @@ export const rankSnapshots = sqliteTable(
     checkedAt: text("checked_at")
       .notNull()
       .default(sql`(current_timestamp)`),
+    // JOB-command-165: "failed" = the provider could not check this
+    // keyword/device (position is then unknown, NOT "not found"). Null on rows
+    // written before this column existed, which were all successful checks.
+    state: text("state", { enum: ["checked", "failed"] }),
+    failureReason: text("failure_reason"),
   },
   (table) => [
     // No standalone index on runId — the unique index below has it as its

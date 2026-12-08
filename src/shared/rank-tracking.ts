@@ -243,3 +243,15 @@ export function scheduleLabel(
 export function devicesCount(devices: RankTrackingConfig["devices"]): number {
   return devices === "both" ? 2 : 1;
 }
+
+/**
+ * A keyword/device a rank run attempted but could not check (JOB-command-165).
+ * Stored on the run so a partial run names what it missed instead of letting
+ * a missing result read as "not ranked".
+ */
+export interface RankCheckFailedKeyword {
+  trackingKeywordId: string;
+  keyword: string;
+  device: "desktop" | "mobile";
+  reason: string;
+}

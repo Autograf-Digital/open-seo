@@ -183,6 +183,20 @@
       "when": 1789455137276,
       "tag": "0025_reports",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1796148195232,
+      "tag": "0026_rank_failed_keywords",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1796712006191,
+      "tag": "0027_rank_check_settlements",
+      "breakpoints": true
     }
   ]
 }

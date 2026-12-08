@@ -4,6 +4,7 @@ import {
   boolean,
   index,
   integer,
+  json,
   pgTable,
   real,
   serial,
@@ -12,6 +13,7 @@ import {
   primaryKey,
 } from "drizzle-orm/pg-core";
 import { organization, user } from "./better-auth-schema";
+import type { RankCheckFailedKeyword } from "@/shared/rank-tracking";
 
 // Timestamps are stored as *text* (same column shape as the SQLite schema).
 // Postgres `timestamptz` would be parsed back into a JS Date by postgres-js
@@ -305,6 +307,17 @@ export const rankCheckRuns = pgTable(
     errorMessage: text("error_message"),
     startedAt: timestampColumn("started_at").notNull().default(isoNow),
     completedAt: timestampColumn("completed_at"),
+    // JOB-command-165. Null on runs finalized before these columns existed:
+    // their coverage and billed failures are unknown, not complete/zero.
+    failedKeywords: json("failed_keywords").$type<RankCheckFailedKeyword[]>(),
+    coverageComplete: boolean("coverage_complete"),
+    // DataForSEO's reported cost of keyword/device calls that failed but were
+    // still billed (the provider receipt, not an estimate).
+    billedFailureCostUsd: real("billed_failure_cost_usd"),
+    // The run's DataForSEO receipt (JOB-command-165), set from
+    // rank_check_settlements, never added to.
+    providerCostUsd: real("provider_cost_usd"),
+    providerCalls: integer("provider_calls"),
   },
   (table) => [
     index("rank_check_runs_config_idx").on(table.configId, table.startedAt),
@@ -313,6 +326,35 @@ export const rankCheckRuns = pgTable(
       .on(table.configId)
       .where(sql`${table.status} IN ('pending', 'running')`),
   ],
+);
+
+// One row per metered DataForSEO call of a rank check run (JOB-command-165);
+// see the SQLite schema for the state machine.
+export const rankCheckSettlements = pgTable(
+  "rank_check_settlements",
+  {
+    key: text("key").primaryKey(),
+    runId: text("run_id")
+      .notNull()
+      .references(() => rankCheckRuns.id, { onDelete: "cascade" }),
+    costUsd: real("cost_usd").notNull(),
+    billedFailure: boolean("billed_failure").notNull().default(false),
+    totalCostCredits: integer("total_cost_credits").notNull().default(0),
+    monthlyCredits: integer("monthly_credits").notNull().default(0),
+    topupCredits: integer("topup_credits").notNull().default(0),
+    monthlyState: text("monthly_state", {
+      enum: ["none", "pending", "attempting", "done", "unconfirmed"],
+    })
+      .notNull()
+      .default("none"),
+    topupState: text("topup_state", {
+      enum: ["none", "pending", "attempting", "done", "unconfirmed"],
+    })
+      .notNull()
+      .default("none"),
+    createdAt: timestampColumn("created_at").notNull().default(isoNow),
+  },
+  (table) => [index("rank_check_settlements_run_idx").on(table.runId)],
 );
 
 // One row per keyword per device per check run
@@ -333,6 +375,11 @@ export const rankSnapshots = pgTable(
     url: text("url"),
     serpFeatures: text("serp_features"), // JSON array of feature type strings
     checkedAt: timestampColumn("checked_at").notNull().default(isoNow),
+    // JOB-command-165: "failed" = the provider could not check this
+    // keyword/device (position is then unknown, NOT "not found"). Null on rows
+    // written before this column existed, which were all successful checks.
+    state: text("state", { enum: ["checked", "failed"] }),
+    failureReason: text("failure_reason"),
   },
   (table) => [
     // No standalone index on runId — the unique index below has it as its

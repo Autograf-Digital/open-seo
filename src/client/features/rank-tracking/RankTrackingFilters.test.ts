@@ -42,12 +42,18 @@ function makeRow(
       previousPosition: null,
       rankingUrl: null,
       serpFeatures: [],
+      state: "checked",
+      failureReason: null,
+      checkedAt: null,
     },
     mobile: {
       position: mobilePosition,
       previousPosition: null,
       rankingUrl: null,
       serpFeatures: [],
+      state: "checked",
+      failureReason: null,
+      checkedAt: null,
     },
   };
 }

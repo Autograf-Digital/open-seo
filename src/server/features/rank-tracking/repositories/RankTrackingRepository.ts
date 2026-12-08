@@ -37,6 +37,7 @@ import {
   insertSnapshots,
   getSnapshotsForRun,
 } from "./runQueries";
+import { refreshRunReceipt } from "./settlementQueries";
 
 // ---------------------------------------------------------------------------
 // Config CRUD
@@ -384,6 +385,7 @@ export const RankTrackingRepository = {
   getActiveRunForConfig,
   insertSnapshots,
   getSnapshotsForRun,
+  refreshRunReceipt,
   getKeywordsForConfig,
   addKeywordsToConfig,
   removeKeywordsFromConfig,

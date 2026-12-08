@@ -221,6 +221,99 @@ export async function assertUsageCreditsAvailable(
 }
 
 /**
+ * The credit plan for a USD provider cost: applies the platform markup and
+ * per-call rounding, converts to credits, and splits monthly `usage_credits`
+ * first, then `topup_credits`. Pure, so a settlement can store the plan before
+ * any debit and replay the exact same split (JOB-command-165).
+ */
+export function planUsageCreditSpend(
+  costUsd: number,
+  monthlyRemaining: number,
+): {
+  totalCostUsd: number;
+  totalCostCredits: number;
+  monthlyCredits: number;
+  topupCredits: number;
+} {
+  const totalCostUsd = roundUsdForBilling(costUsd * SEO_DATA_COST_MARKUP);
+  const totalCostCredits = Math.ceil(
+    totalCostUsd * AUTUMN_SEO_DATA_CREDITS_PER_USD,
+  );
+  if (totalCostCredits <= 0) {
+    return {
+      totalCostUsd,
+      totalCostCredits: 0,
+      monthlyCredits: 0,
+      topupCredits: 0,
+    };
+  }
+  // Clamp at 0: Autumn balances can read negative after an overdraft, and a
+  // negative monthly reading here would inflate the topup deduction.
+  const monthlyCredits = Math.min(
+    Math.max(monthlyRemaining, 0),
+    totalCostCredits,
+  );
+  return {
+    totalCostUsd,
+    totalCostCredits,
+    monthlyCredits,
+    topupCredits: totalCostCredits - monthlyCredits,
+  };
+}
+
+/**
+ * One debit against one balance. `properties` travel on the Autumn event; a
+ * settlement passes its stable key there so an event can be matched to its
+ * settlement record. Autumn's track() takes no idempotency key, which is why
+ * a settlement guards replays with its own record instead.
+ */
+export async function debitUsageCredits(args: {
+  customerId: string;
+  balance: "monthly" | "topup";
+  credits: number;
+  properties: Record<string, unknown>;
+}): Promise<void> {
+  if (args.credits <= 0) return;
+  const featureId =
+    args.balance === "monthly"
+      ? AUTUMN_SEO_DATA_BALANCE_FEATURE_ID
+      : AUTUMN_SEO_DATA_TOPUP_BALANCE_FEATURE_ID;
+  await autumn.track(
+    {
+      customerId: args.customerId,
+      featureId,
+      value: args.credits,
+      properties: { ...args.properties, balanceFeatureId: featureId },
+    },
+    AUTUMN_TRACK_RETRY_OPTIONS,
+  );
+}
+
+/** The usage:credits_consume analytics event for one settled spend. */
+export async function captureUsageCreditSpend(args: {
+  customer: BillingCustomerContext;
+  creditFeature: CreditFeature;
+  totalCostUsd: number;
+  totalCostCredits: number;
+  monthlyCredits: number;
+  topupCredits: number;
+}): Promise<void> {
+  await captureServerEvent({
+    distinctId: args.customer.userId,
+    event: "usage:credits_consume",
+    organizationId: args.customer.organizationId,
+    properties: {
+      project_id: args.customer.projectId,
+      credit_feature: args.creditFeature,
+      monthly_credits: args.monthlyCredits,
+      topup_credits: args.topupCredits,
+      total_credits: args.totalCostCredits,
+      cost_usd: args.totalCostUsd,
+    },
+  });
+}
+
+/**
  * Deducts a USD provider cost from the org's shared usage-credit pool: applies
  * the platform markup, converts to credits, spends monthly `usage_credits`
  * first then `topup_credits`, and emits the usage:credits_consume event. Both
@@ -235,70 +328,37 @@ export async function trackUsageCreditSpend(args: {
   monthlyRemaining: number;
   properties?: Record<string, unknown>;
 }): Promise<{ monthlyCredits: number; topupCredits: number }> {
-  const totalCostUsd = roundUsdForBilling(args.costUsd * SEO_DATA_COST_MARKUP);
-  const totalCostCredits = Math.ceil(
-    totalCostUsd * AUTUMN_SEO_DATA_CREDITS_PER_USD,
-  );
-  if (totalCostCredits <= 0) return { monthlyCredits: 0, topupCredits: 0 };
-
-  // Clamp at 0: Autumn balances can read negative after an overdraft, and a
-  // negative monthly reading here would inflate the topup deduction.
-  const monthlyDeduct = Math.min(
-    Math.max(args.monthlyRemaining, 0),
-    totalCostCredits,
-  );
-  const topupDeduct = totalCostCredits - monthlyDeduct;
+  const plan = planUsageCreditSpend(args.costUsd, args.monthlyRemaining);
+  if (plan.totalCostCredits <= 0) return { monthlyCredits: 0, topupCredits: 0 };
 
   const properties = {
     currency: "USD",
     creditFeature: args.creditFeature,
-    totalCostUsd,
-    totalCostCredits,
+    totalCostUsd: plan.totalCostUsd,
+    totalCostCredits: plan.totalCostCredits,
     ...args.properties,
   };
 
-  if (monthlyDeduct > 0) {
-    await autumn.track(
-      {
-        customerId: args.customerId,
-        featureId: AUTUMN_SEO_DATA_BALANCE_FEATURE_ID,
-        value: monthlyDeduct,
-        properties: {
-          ...properties,
-          balanceFeatureId: AUTUMN_SEO_DATA_BALANCE_FEATURE_ID,
-        },
-      },
-      AUTUMN_TRACK_RETRY_OPTIONS,
-    );
-  }
-
-  if (topupDeduct > 0) {
-    await autumn.track(
-      {
-        customerId: args.customerId,
-        featureId: AUTUMN_SEO_DATA_TOPUP_BALANCE_FEATURE_ID,
-        value: topupDeduct,
-        properties: {
-          ...properties,
-          balanceFeatureId: AUTUMN_SEO_DATA_TOPUP_BALANCE_FEATURE_ID,
-        },
-      },
-      AUTUMN_TRACK_RETRY_OPTIONS,
-    );
-  }
-
-  await captureServerEvent({
-    distinctId: args.customer.userId,
-    event: "usage:credits_consume",
-    organizationId: args.customer.organizationId,
-    properties: {
-      project_id: args.customer.projectId,
-      credit_feature: args.creditFeature,
-      monthly_credits: monthlyDeduct,
-      topup_credits: topupDeduct,
-      total_credits: totalCostCredits,
-      cost_usd: totalCostUsd,
-    },
+  await debitUsageCredits({
+    customerId: args.customerId,
+    balance: "monthly",
+    credits: plan.monthlyCredits,
+    properties,
   });
-  return { monthlyCredits: monthlyDeduct, topupCredits: topupDeduct };
+  await debitUsageCredits({
+    customerId: args.customerId,
+    balance: "topup",
+    credits: plan.topupCredits,
+    properties,
+  });
+
+  await captureUsageCreditSpend({
+    customer: args.customer,
+    creditFeature: args.creditFeature,
+    ...plan,
+  });
+  return {
+    monthlyCredits: plan.monthlyCredits,
+    topupCredits: plan.topupCredits,
+  };
 }

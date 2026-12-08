@@ -45,6 +45,47 @@ vi.mock("@/server/billing/subscription", async (importOriginal) => {
   };
 });
 
+// In-memory settlement table (JOB-command-165): same contract as
+// settlementQueries.ts (insert-if-absent, conditional leg transitions).
+type StoredSettlement = {
+  key: string;
+  runId: string;
+  costUsd: number;
+  billedFailure: boolean;
+  totalCostCredits: number;
+  monthlyCredits: number;
+  topupCredits: number;
+  monthlyState: string;
+  topupState: string;
+};
+const settlementStore = vi.hoisted(() => new Map<string, StoredSettlement>());
+vi.mock(
+  "@/server/features/rank-tracking/repositories/settlementQueries",
+  () => ({
+    insertSettlementIfAbsent: async (row: StoredSettlement) => {
+      if (!settlementStore.has(row.key))
+        settlementStore.set(row.key, { ...row });
+      return { ...settlementStore.get(row.key)! };
+    },
+    getSettlement: async (key: string) => {
+      const row = settlementStore.get(key);
+      return row ? { ...row } : null;
+    },
+    transitionSettlementLeg: async (
+      key: string,
+      balance: "monthly" | "topup",
+      from: string,
+      to: string,
+    ) => {
+      const row = settlementStore.get(key);
+      const field = balance === "monthly" ? "monthlyState" : "topupState";
+      if (!row || row[field] !== from) return false;
+      row[field] = to;
+      return true;
+    },
+  }),
+);
+
 vi.mock("@/server/lib/runtime-env", () => ({
   isHostedServerAuthMode: isHostedServerAuthModeMock,
 }));
@@ -106,6 +147,7 @@ import {
 } from "@/server/lib/dataforseo/client";
 import { DataforseoChargedTaskError } from "@/server/lib/dataforseo/envelope";
 import { fetchBacklinksSummary } from "@/server/lib/dataforseo/backlinks";
+import { fetchRankCheckSerp } from "@/server/lib/dataforseo/serp";
 
 const billingCustomer = {
   organizationId: "org_123",
@@ -534,5 +576,194 @@ describe("mapDataforseoPathToCreditFeature", () => {
         "live",
       ]),
     ).toBe("keyword_research");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// JOB-command-165: idempotent rank-check settlement.
+// ---------------------------------------------------------------------------
+
+const COST = 0.002;
+const CREDITS = Math.ceil(
+  (Math.round(COST * SEO_DATA_COST_MARKUP * 1e6) / 1e6) *
+    AUTUMN_SEO_DATA_CREDITS_PER_USD,
+);
+const rankResult = (costUsd: number) => ({
+  data: {
+    keywordId: "kw_1",
+    keyword: "custom closets",
+    position: 3,
+    url: "https://a1closets.ca/",
+    serpFeatures: [],
+  },
+  billing: {
+    costUsd,
+    path: ["v3", "serp", "google", "organic", "live", "advanced"],
+  },
+});
+
+describe("CONTRACT: rank-check calls settle idempotently by settlement key", () => {
+  const RUN = "run_settle";
+  const KEY = `${RUN}:live-batch-0:kw_1:mobile:0`;
+  const rankInput = {
+    keyword: "custom closets",
+    keywordId: "kw_1",
+    locationCode: 2124,
+    languageCode: "en",
+    device: "mobile" as const,
+    targetDomain: "a1closets.ca",
+    depth: 20,
+    rankCheckSettlement: { runId: RUN, key: KEY },
+  };
+  beforeEach(() => {
+    vi.clearAllMocks();
+    settlementStore.clear();
+    setupHostedMode();
+    mockBalances(5000, 0);
+  });
+
+  it("writes the settlement record before the debit and passes the key on the debit", async () => {
+    let recordAtDebit: StoredSettlement | undefined;
+    trackMock.mockImplementation(() => {
+      recordAtDebit = { ...settlementStore.get(KEY)! };
+    });
+    vi.mocked(fetchRankCheckSerp).mockResolvedValue(rankResult(COST));
+    await createDataforseoClient(billingCustomer).serp.rankCheck(rankInput);
+
+    expect(recordAtDebit).toMatchObject({
+      key: KEY,
+      runId: RUN,
+      costUsd: COST,
+      monthlyCredits: CREDITS,
+      monthlyState: "attempting",
+    });
+    expect(trackMock).toHaveBeenCalledTimes(1);
+    expect(trackMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        featureId: AUTUMN_SEO_DATA_BALANCE_FEATURE_ID,
+        value: CREDITS,
+      }),
+      expect.anything(),
+    );
+    expect(trackMock.mock.calls[0][0].properties).toMatchObject({
+      settlementKey: `${KEY}:monthly`,
+      rankCheckRunId: RUN,
+    });
+    expect(settlementStore.get(KEY)).toMatchObject({ monthlyState: "done" });
+  });
+
+  it("a replay of the same call (same key) never debits again", async () => {
+    vi.mocked(fetchRankCheckSerp).mockResolvedValue(rankResult(COST));
+    const client = createDataforseoClient(billingCustomer);
+    await client.serp.rankCheck(rankInput);
+    await client.serp.rankCheck(rankInput);
+    expect(trackMock).toHaveBeenCalledTimes(1);
+    expect(settlementStore.size).toBe(1);
+  });
+
+  it("a replay reuses the stored credit plan, not a fresh split", async () => {
+    vi.mocked(fetchRankCheckSerp).mockResolvedValue(rankResult(COST));
+    // First attempt stored the plan but stopped before its debit.
+    settlementStore.set(KEY, {
+      key: KEY,
+      runId: RUN,
+      costUsd: COST,
+      billedFailure: false,
+      totalCostCredits: CREDITS,
+      monthlyCredits: 0,
+      topupCredits: CREDITS,
+      monthlyState: "none",
+      topupState: "pending",
+    });
+    await createDataforseoClient(billingCustomer).serp.rankCheck(rankInput);
+    expect(trackMock).toHaveBeenCalledTimes(1);
+    expect(trackMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        featureId: AUTUMN_SEO_DATA_TOPUP_BALANCE_FEATURE_ID,
+        value: CREDITS,
+      }),
+      expect.anything(),
+    );
+  });
+
+  it("a debit whose outcome is unknown is marked unconfirmed and never re-debited on replay", async () => {
+    vi.mocked(fetchRankCheckSerp).mockResolvedValue(rankResult(COST));
+    trackMock.mockImplementationOnce(() => {
+      throw new Error("Autumn 502");
+    });
+    const client = createDataforseoClient(billingCustomer);
+    await expect(client.serp.rankCheck(rankInput)).rejects.toThrow(
+      "Autumn 502",
+    );
+    expect(settlementStore.get(KEY)).toMatchObject({
+      monthlyState: "unconfirmed",
+    });
+    await client.serp.rankCheck(rankInput);
+    expect(trackMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a debit left in flight by an earlier attempt is marked unconfirmed, not debited again", async () => {
+    vi.mocked(fetchRankCheckSerp).mockResolvedValue(rankResult(COST));
+    settlementStore.set(KEY, {
+      key: KEY,
+      runId: RUN,
+      costUsd: COST,
+      billedFailure: false,
+      totalCostCredits: CREDITS,
+      monthlyCredits: CREDITS,
+      topupCredits: 0,
+      monthlyState: "attempting",
+      topupState: "none",
+    });
+    await createDataforseoClient(billingCustomer).serp.rankCheck(rankInput);
+    expect(trackMock).not.toHaveBeenCalled();
+    expect(settlementStore.get(KEY)).toMatchObject({
+      monthlyState: "unconfirmed",
+    });
+  });
+
+  it("a zero-cost call is recorded for the receipt with zero debit", async () => {
+    vi.mocked(fetchRankCheckSerp).mockResolvedValue(rankResult(0));
+    await createDataforseoClient(billingCustomer).serp.rankCheck(rankInput);
+    expect(trackMock).not.toHaveBeenCalled();
+    expect(settlementStore.get(KEY)).toMatchObject({
+      costUsd: 0,
+      totalCostCredits: 0,
+      monthlyState: "none",
+      topupState: "none",
+    });
+  });
+
+  it("a billed failed call settles once, flagged as a billed failure", async () => {
+    vi.mocked(fetchRankCheckSerp).mockRejectedValue(
+      new DataforseoChargedTaskError(
+        "Internal SE Server Error.",
+        { costUsd: COST, path: ["v3", "serp"] },
+        false,
+        "UPSTREAM_UNAVAILABLE",
+      ),
+    );
+    await expect(
+      createDataforseoClient(billingCustomer).serp.rankCheck(rankInput),
+    ).rejects.toThrow("Internal SE Server Error.");
+    expect(settlementStore.get(KEY)).toMatchObject({
+      costUsd: COST,
+      billedFailure: true,
+      monthlyState: "done",
+    });
+    expect(trackMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("self-hosted mode records the call for the run's receipt without any debit", async () => {
+    isHostedServerAuthModeMock.mockResolvedValue(false);
+    vi.mocked(fetchRankCheckSerp).mockResolvedValue(rankResult(COST));
+    await createDataforseoClient(billingCustomer).serp.rankCheck(rankInput);
+    expect(checkMock).not.toHaveBeenCalled();
+    expect(trackMock).not.toHaveBeenCalled();
+    expect(settlementStore.get(KEY)).toMatchObject({
+      costUsd: COST,
+      totalCostCredits: 0,
+      monthlyState: "none",
+    });
   });
 });

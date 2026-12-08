@@ -121,7 +121,7 @@ describe("rank check task queue", () => {
     expect(
       parseDataforseoRequestBody(fetchMock.mock.calls[0]?.[1]),
     ).toMatchObject([stopCrawl, stopCrawl, stopCrawl]);
-    expect(result.data).toEqual([
+    expect(result.data.posted).toEqual([
       {
         keyword: "alpha",
         keywordId: "kw-1",
@@ -133,6 +133,17 @@ describe("rank check task queue", () => {
         keywordId: "kw-1",
         device: "mobile",
         taskId: "task-b",
+      },
+    ]);
+    // JOB-command-165: the rejected entry comes back with its own reported
+    // cost, so the workflow can tell a billed rejection from an unbilled one.
+    expect(result.data.rejected).toEqual([
+      {
+        keyword: "beta",
+        keywordId: "kw-2",
+        device: "desktop",
+        costUsd: 0.0006,
+        message: "Task Limit Exceeded",
       },
     ]);
     // The rejected entry's cost is still metered: a charge is a charge.

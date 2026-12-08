@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- the live and queued rank-check paths share their settlement and retry rules (JOB-command-165) */
 import type { WorkflowStep } from "cloudflare:workers";
 import { RankTrackingRepository } from "@/server/features/rank-tracking/repositories/RankTrackingRepository";
 import {
@@ -11,6 +12,7 @@ import type {
   RankCheckTaskInput,
 } from "@/server/lib/dataforseo";
 import { AppError } from "@/server/lib/errors";
+import { DataforseoChargedTaskError } from "@/server/lib/dataforseo/envelope";
 import type { RankTrackingConfig } from "@/types/schemas/rank-tracking";
 import { KEYWORDS_PER_BATCH } from "@/shared/rank-tracking";
 import { pgStep } from "@/server/workflows/pgStep";
@@ -38,7 +40,73 @@ function mapResultsToSnapshotRows(
     url: r.url,
     serpFeatures:
       r.serpFeatures.length > 0 ? JSON.stringify(r.serpFeatures) : null,
+    state: "checked" as const,
+    failureReason: null,
   }));
+}
+
+/** Most retries of one keyword/device inside a run (JOB-command-165). */
+export const MAX_IN_RUN_RETRIES = 2;
+
+/**
+ * True only when DataForSEO itself answered that this provider-side failure
+ * cost nothing: a task-level error carrying its receipt with cost 0. That is
+ * the one failure that may be retried or re-run live (JOB-command-165).
+ *
+ * Everything else is not retried. A billed failure would be paid twice. A
+ * timeout, an HTTP 5xx or any UPSTREAM_UNAVAILABLE without a receipt may
+ * already have been accepted and billed by DataForSEO, so replaying it could
+ * pay for the same keyword twice without knowing. Our own errors (no credits,
+ * bad key, validation) would fail again.
+ */
+function isConfirmedUnbilled(reason: unknown): boolean {
+  return (
+    reason instanceof DataforseoChargedTaskError &&
+    reason.code === "UPSTREAM_UNAVAILABLE" &&
+    reason.billing.costUsd === 0
+  );
+}
+
+/** An upstream failure with no receipt: DataForSEO may have billed it. */
+function isPossiblyBilled(reason: unknown): boolean {
+  return (
+    reason instanceof AppError &&
+    reason.code === "UPSTREAM_UNAVAILABLE" &&
+    !(reason instanceof DataforseoChargedTaskError)
+  );
+}
+
+function failureMessage(reason: unknown): string {
+  const message =
+    (reason instanceof Error ? reason.message : String(reason)).trim() ||
+    "Rank check failed";
+  return isPossiblyBilled(reason)
+    ? `${message} (outcome unknown, possibly billed by DataForSEO; not retried)`
+    : message;
+}
+
+/** One failed snapshot row: the keyword/device was attempted, not checked. */
+function failedSnapshotRow(
+  runId: string,
+  task: RankCheckTaskInput,
+  reason: string,
+) {
+  return {
+    runId,
+    trackingKeywordId: task.keywordId,
+    keyword: task.keyword,
+    device: task.device,
+    position: null,
+    url: null,
+    serpFeatures: null,
+    state: "failed" as const,
+    failureReason: reason.slice(0, 1000),
+  };
+}
+
+/** The settlement key of one metered call; stable across step replays. */
+function settlementKey(runId: string, ...parts: Array<string | number>) {
+  return [runId, ...parts].join(":");
 }
 
 interface CheckContext {
@@ -76,31 +144,61 @@ function expandToTaskInputs(
 // ---------------------------------------------------------------------------
 
 /**
- * Check keyword/device pairs against the live endpoint and persist snapshots.
- * Per-call failures are logged and skipped (the metered client already charged
- * or refused each call individually). Returns the snapshot count written.
+ * Check keyword/device pairs against the live endpoint and persist one row
+ * per attempted pair (JOB-command-165): a result as state=checked, and a call
+ * that failed as state=failed with the provider's reason, never as a missing
+ * row that later reads as "not ranked". Only a failure DataForSEO confirmed
+ * unbilled is retried (at most MAX_IN_RUN_RETRIES times). Each call settles
+ * under a key built from the run, `stepName`, keyword/device and attempt, and
+ * the run's receipt is then set from its settlement records. This is the last
+ * attempt on both paths. Returns the checked count.
  */
 async function checkBatchLive(
   ctx: CheckContext,
   tasks: RankCheckTaskInput[],
+  stepName: string,
 ): Promise<number> {
-  const settled = await Promise.allSettled(
-    tasks.map((task) =>
-      ctx.client.serp
-        .rankCheck({
-          keyword: task.keyword,
-          keywordId: task.keywordId,
-          locationCode: ctx.locationCode,
-          languageCode: ctx.languageCode,
-          locationName: ctx.locationName,
-          device: task.device,
-          targetDomain: ctx.domain,
-          depth: ctx.serpDepth,
-        })
-        .then((r) => ({ ...r, device: task.device })),
-    ),
-  );
+  const callOnce = (task: RankCheckTaskInput, attempt: number) =>
+    ctx.client.serp
+      .rankCheck({
+        keyword: task.keyword,
+        keywordId: task.keywordId,
+        locationCode: ctx.locationCode,
+        languageCode: ctx.languageCode,
+        locationName: ctx.locationName,
+        device: task.device,
+        targetDomain: ctx.domain,
+        depth: ctx.serpDepth,
+        rankCheckSettlement: {
+          runId: ctx.runId,
+          key: settlementKey(
+            ctx.runId,
+            stepName,
+            task.keywordId,
+            task.device,
+            attempt,
+          ),
+        },
+      })
+      .then((r) => ({ ...r, device: task.device }));
+  const callWithRetry = async (
+    task: RankCheckTaskInput,
+  ): Promise<RankCheckResultWithDevice> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await callOnce(task, attempt);
+      } catch (reason) {
+        if (attempt >= MAX_IN_RUN_RETRIES || !isConfirmedUnbilled(reason))
+          throw reason;
+        console.warn(
+          `[rank-check] ${ctx.runId} retry ${attempt + 1}/${MAX_IN_RUN_RETRIES} keyword="${task.keyword}" device=${task.device}`,
+        );
+      }
+    }
+  };
+  const settled = await Promise.allSettled(tasks.map(callWithRetry));
   const results: RankCheckResultWithDevice[] = [];
+  const failures: Array<{ task: RankCheckTaskInput; reason: string }> = [];
   let firstError: string | null = null;
   settled.forEach((outcome, index) => {
     if (outcome.status === "fulfilled") {
@@ -109,13 +207,14 @@ async function checkBatchLive(
     }
     const reason: unknown = outcome.reason;
     const code = reason instanceof AppError ? reason.code : "UNKNOWN";
-    const message = reason instanceof Error ? reason.message : String(reason);
+    const message = failureMessage(reason);
     firstError ??= message;
+    const task = tasks[index];
+    failures.push({ task, reason: message });
     // DataForSEO erring on its own side is a provider flake, not our bug: the
-    // keyword just misses this run and finalize reports it to the user. Every
+    // keyword is stored as failed and finalize names it on the run. Every
     // other rejection (no credits, bad API key) is ours and stays at error.
     const log = code === "UPSTREAM_UNAVAILABLE" ? console.warn : console.error;
-    const task = tasks[index];
     log(
       `[rank-check] ${ctx.runId} live call failed (${code}) keyword="${task.keyword}" device=${task.device}: ${message}`,
     );
@@ -123,11 +222,16 @@ async function checkBatchLive(
   if (firstError) {
     await RankTrackingRepository.setRunErrorIfEmpty(ctx.runId, firstError);
   }
-  if (results.length > 0) {
-    await RankTrackingRepository.insertSnapshots(
-      mapResultsToSnapshotRows(ctx.runId, results),
-    );
+  const rows = [
+    ...mapResultsToSnapshotRows(ctx.runId, results),
+    ...failures.map(({ task, reason }) =>
+      failedSnapshotRow(ctx.runId, task, reason),
+    ),
+  ];
+  if (rows.length > 0) {
+    await RankTrackingRepository.insertSnapshots(rows);
   }
+  await RankTrackingRepository.refreshRunReceipt(ctx.runId);
   return results.length;
 }
 
@@ -147,19 +251,15 @@ export async function runLiveCheck(
     const batchIndex = Math.floor(i / KEYWORDS_PER_BATCH);
     const keywordsChecked = i + keywordBatch.length;
 
-    await pgStep(
-      step,
-      `live-batch-${batchIndex}`,
-      SINGLE_ATTEMPT_STEP_CONFIG,
-      async () => {
-        const written = await checkBatchLive(ctx, batchTasks);
-        // Progress for the UI; finalize recounts from the DB anyway.
-        await RankTrackingRepository.updateRun(ctx.runId, {
-          keywordsChecked,
-        });
-        return written;
-      },
-    );
+    const stepName = `live-batch-${batchIndex}`;
+    await pgStep(step, stepName, SINGLE_ATTEMPT_STEP_CONFIG, async () => {
+      const written = await checkBatchLive(ctx, batchTasks, stepName);
+      // Progress for the UI; finalize recounts from the DB anyway.
+      await RankTrackingRepository.updateRun(ctx.runId, {
+        keywordsChecked,
+      });
+      return written;
+    });
   }
 }
 
@@ -196,8 +296,8 @@ interface CollectRoundOutcome {
   collected: number;
   /** Tasks still in DataForSEO's queue — poll again next round. */
   stillPending: PostedRankCheckTask[];
-  /** Tasks DataForSEO failed — route to the live fallback. */
-  failed: PostedRankCheckTask[];
+  /** Tasks DataForSEO failed, with its message (billed at post). */
+  failed: Array<PostedRankCheckTask & { message: string }>;
 }
 
 /**
@@ -211,7 +311,7 @@ async function collectQueuedRound(
 ): Promise<CollectRoundOutcome> {
   const completed: RankCheckResultWithDevice[] = [];
   const stillPending: PostedRankCheckTask[] = [];
-  const failed: PostedRankCheckTask[] = [];
+  const failed: CollectRoundOutcome["failed"] = [];
   let firstError: string | null = null;
 
   for (let i = 0; i < tasks.length; i += TASK_GET_CONCURRENCY) {
@@ -242,7 +342,7 @@ async function collectQueuedRound(
           `[rank-check] ${ctx.runId} task ${task.taskId} failed: ${result.value.message}`,
         );
         firstError ??= result.value.message;
-        failed.push(task);
+        failed.push({ ...task, message: result.value.message });
       } else {
         completed.push({ ...result.value.result, device: task.device });
       }
@@ -261,7 +361,11 @@ async function collectQueuedRound(
       ctx.runId,
     );
     await RankTrackingRepository.updateRun(ctx.runId, {
-      keywordsChecked: new Set(snapshots.map((s) => s.trackingKeywordId)).size,
+      keywordsChecked: new Set(
+        snapshots
+          .filter((s) => s.state !== "failed")
+          .map((s) => s.trackingKeywordId),
+      ).size,
     });
   }
 
@@ -274,19 +378,34 @@ export interface QueuedCheckStats {
   queueTasks: number;
   /** Task results collected from the queue within the polling window. */
   queueCollected: number;
-  /** Tasks routed to the live fallback (rejected, failed, or timed out). */
+  /** Tasks DataForSEO confirmed unbilled, re-run on the live endpoint. */
   fallbackTasks: number;
   /** Fallback tasks that produced a snapshot. */
   fallbackChecked: number;
+  /**
+   * Tasks stored as failed without a second attempt because DataForSEO billed
+   * them or may have (JOB-command-165): failed or unfinished queued tasks,
+   * billed rejections, and posts whose outcome is unknown.
+   */
+  notRetried: number;
 }
+
+/** A keyword/device the queued path will not re-run, with its reason. */
+type Unchecked = { task: RankCheckTaskInput; reason: string };
 
 /**
  * Check keywords via DataForSEO's standard task queue (~30% of live cost).
- * Posts every keyword/device pair as a queued task, then polls task_get for
- * ~15 minutes, writing snapshots incrementally as tasks complete. Anything
- * still unfinished after the polling window — plus tasks DataForSEO rejected
- * or failed — gets one shot at the live endpoint so a run never hangs on a
- * stuck queue. Billing happens at task_post (and per live-fallback call).
+ * Posts every keyword/device pair as a queued task (each post settles under
+ * run id + post batch), then polls task_get for ~15 minutes, writing
+ * snapshots incrementally as tasks complete.
+ *
+ * A pair is re-run on the live endpoint only when DataForSEO confirmed it did
+ * not bill it: a rejected task whose own reported cost is 0, or a failed post
+ * with a cost-0 receipt (JOB-command-165). Every other pair that was not
+ * collected is stored as failed with its reason and not re-run, because its
+ * queued task was billed or may have been: a task that failed in the queue,
+ * one still queued when the window closed, a billed rejection, and a post
+ * whose outcome is unknown (timeout, 5xx, no receipt).
  */
 export async function runQueuedCheck(
   step: WorkflowStep,
@@ -295,46 +414,78 @@ export async function runQueuedCheck(
   const taskInputs = expandToTaskInputs(ctx.keywords, ctx.devices);
 
   // Post all tasks to the queue, <=100 per request, one metered step each.
-  // A failed chunk must not abort the run — earlier chunks were already
-  // charged at DataForSEO, so their results have to be collected. The failed
-  // chunk's pairs go to the live fallback instead.
+  // A failed chunk must not abort the run: earlier chunks were already
+  // charged at DataForSEO, so their results have to be collected.
   let pending: PostedRankCheckTask[] = [];
   const fallback: RankCheckTaskInput[] = [];
+  const unchecked: Unchecked[] = [];
   for (let i = 0; i < taskInputs.length; i += MAX_TASKS_PER_POST) {
     const chunk = taskInputs.slice(i, i + MAX_TASKS_PER_POST);
     const postIndex = Math.floor(i / MAX_TASKS_PER_POST);
-    let posted: PostedRankCheckTask[];
+    const stepName = `post-tasks-${postIndex}`;
+    let outcome: Awaited<
+      ReturnType<CheckContext["client"]["serp"]["rankCheckTaskPost"]>
+    >;
     try {
-      posted = await pgStep(
+      outcome = await pgStep(
         step,
-        `post-tasks-${postIndex}`,
+        stepName,
         SINGLE_ATTEMPT_STEP_CONFIG,
-        async () =>
-          ctx.client.serp.rankCheckTaskPost({
-            tasks: chunk,
-            locationCode: ctx.locationCode,
-            languageCode: ctx.languageCode,
-            locationName: ctx.locationName,
-            depth: ctx.serpDepth,
-            targetDomain: ctx.domain,
-          }),
+        async () => {
+          try {
+            return await ctx.client.serp.rankCheckTaskPost({
+              tasks: chunk,
+              locationCode: ctx.locationCode,
+              languageCode: ctx.languageCode,
+              locationName: ctx.locationName,
+              depth: ctx.serpDepth,
+              targetDomain: ctx.domain,
+              rankCheckSettlement: {
+                runId: ctx.runId,
+                key: settlementKey(ctx.runId, stepName),
+              },
+            });
+          } finally {
+            await RankTrackingRepository.refreshRunReceipt(ctx.runId);
+          }
+        },
       );
     } catch (error) {
-      console.warn(
-        `[rank-check] ${ctx.runId} post-tasks-${postIndex} failed:`,
-        error,
-      );
-      fallback.push(...chunk);
+      console.warn(`[rank-check] ${ctx.runId} ${stepName} failed:`, error);
+      if (isConfirmedUnbilled(error)) {
+        fallback.push(...chunk);
+      } else {
+        const reason = `Queued task post failed: ${failureMessage(error)}`;
+        unchecked.push(...chunk.map((task) => ({ task, reason })));
+      }
       continue;
     }
-    pending.push(...posted);
-    if (posted.length < chunk.length) {
-      const acceptedKeys = new Set(
-        posted.map((t) => `${t.keywordId}:${t.device}`),
-      );
-      fallback.push(
-        ...chunk.filter((t) => !acceptedKeys.has(`${t.keywordId}:${t.device}`)),
-      );
+    pending.push(...outcome.posted);
+    const answered = new Set(
+      [...outcome.posted, ...outcome.rejected].map(
+        (t) => `${t.keywordId}:${t.device}`,
+      ),
+    );
+    for (const rejected of outcome.rejected) {
+      const task = {
+        keyword: rejected.keyword,
+        keywordId: rejected.keywordId,
+        device: rejected.device,
+      };
+      if (rejected.costUsd === 0) fallback.push(task);
+      else
+        unchecked.push({
+          task,
+          reason: `DataForSEO rejected the queued task and billed it: ${rejected.message}`,
+        });
+    }
+    for (const task of chunk) {
+      if (!answered.has(`${task.keywordId}:${task.device}`))
+        unchecked.push({
+          task,
+          reason:
+            "DataForSEO returned no outcome for the queued task (possibly billed; not retried)",
+        });
     }
   }
 
@@ -343,12 +494,13 @@ export async function runQueuedCheck(
     queueCollected: 0,
     fallbackTasks: 0,
     fallbackChecked: 0,
+    notRetried: 0,
   };
 
   // Poll until everything is collected or the ~15 minute window closes. A
   // collect failure (past its retries) leaves that round's tasks pending for
-  // the next round — or the live fallback — instead of failing the run; the
-  // posted tasks are already paid for.
+  // the next round instead of failing the run; the posted tasks are already
+  // paid for.
   for (
     let round = 0;
     round < QUEUED_POLL_INTERVALS.length && pending.length > 0;
@@ -376,31 +528,74 @@ export async function runQueuedCheck(
 
     stats.queueCollected += outcome.collected;
     pending = [...outcome.stillPending, ...overflow];
-    fallback.push(...outcome.failed);
+    // A queued task that failed was billed at post: stored as failed, not
+    // re-run live (that would be a second charge for the same keyword).
+    unchecked.push(
+      ...outcome.failed.map(({ message, ...task }) => ({
+        task: {
+          keyword: task.keyword,
+          keywordId: task.keywordId,
+          device: task.device,
+        },
+        reason: `Queued task failed at DataForSEO (billed; not retried): ${message}`,
+      })),
+    );
   }
 
-  // Live fallback: queued tasks that never finished, failed, or were rejected
-  // at post time. A straggler is double-billed (customer was metered the
-  // queued post cost and now the live call too — fractions of a cent).
-  // Progress isn't updated here; finalize recounts keywordsChecked from the
-  // DB.
-  const stragglers: RankCheckTaskInput[] = [...fallback, ...pending];
-  stats.fallbackTasks = stragglers.length;
-  if (stragglers.length === 0) return stats;
+  // Still queued when the window closed: billed at post, so not re-run live.
+  unchecked.push(
+    ...pending.map((task) => ({
+      task: {
+        keyword: task.keyword,
+        keywordId: task.keywordId,
+        device: task.device,
+      },
+      reason:
+        "Still queued at DataForSEO when the polling window closed (billed; not re-run live)",
+    })),
+  );
+  stats.notRetried = unchecked.length;
+  if (unchecked.length > 0) {
+    await pgStep(
+      step,
+      "record-unchecked",
+      SINGLE_ATTEMPT_STEP_CONFIG,
+      async () => {
+        await RankTrackingRepository.setRunErrorIfEmpty(
+          ctx.runId,
+          unchecked[0].reason,
+        );
+        for (let i = 0; i < unchecked.length; i += MAX_TASKS_PER_POST) {
+          await RankTrackingRepository.insertSnapshots(
+            unchecked
+              .slice(i, i + MAX_TASKS_PER_POST)
+              .map(({ task, reason }) =>
+                failedSnapshotRow(ctx.runId, task, reason),
+              ),
+          );
+        }
+        return unchecked.length;
+      },
+    );
+  }
+
+  // Live fallback: only pairs DataForSEO confirmed it did not bill.
+  stats.fallbackTasks = fallback.length;
+  if (fallback.length === 0) return stats;
 
   console.log(
-    `[rank-check] ${ctx.runId} live fallback for ${stragglers.length} task(s)`,
+    `[rank-check] ${ctx.runId} live fallback for ${fallback.length} unbilled task(s)`,
   );
 
-  for (let i = 0; i < stragglers.length; i += KEYWORDS_PER_BATCH) {
-    const batch = stragglers.slice(i, i + KEYWORDS_PER_BATCH);
-    const batchIndex = Math.floor(i / KEYWORDS_PER_BATCH);
+  for (let i = 0; i < fallback.length; i += KEYWORDS_PER_BATCH) {
+    const batch = fallback.slice(i, i + KEYWORDS_PER_BATCH);
+    const stepName = `fallback-batch-${Math.floor(i / KEYWORDS_PER_BATCH)}`;
 
     stats.fallbackChecked += await pgStep(
       step,
-      `fallback-batch-${batchIndex}`,
+      stepName,
       SINGLE_ATTEMPT_STEP_CONFIG,
-      () => checkBatchLive(ctx, batch),
+      () => checkBatchLive(ctx, batch, stepName),
     );
   }
 

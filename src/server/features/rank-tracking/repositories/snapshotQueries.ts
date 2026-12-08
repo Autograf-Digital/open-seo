@@ -7,8 +7,11 @@ import {
   gte,
   inArray,
   lte,
+  isNull,
   max,
   min,
+  ne,
+  or,
   sql,
 } from "drizzle-orm";
 import { db } from "@/db";
@@ -25,6 +28,12 @@ function completedRunIdsForConfig(configId: string) {
         eq(rankCheckRuns.status, "completed"),
       ),
     );
+}
+
+/** A failed keyword/device has no position: it is not "not ranking"
+ * (JOB-command-165). Legacy rows have no state and were all successful. */
+function checkedSnapshotsOnly() {
+  return or(isNull(rankSnapshots.state), ne(rankSnapshots.state, "failed"));
 }
 
 function cutoffTimestamp(sinceDays: number): string {
@@ -55,6 +64,7 @@ export async function getKeywordHistory(
         inArray(rankSnapshots.runId, completedRunIdsForConfig(configId)),
         eq(rankSnapshots.trackingKeywordId, trackingKeywordId),
         gte(rankSnapshots.checkedAt, cutoffTimestamp(sinceDays)),
+        checkedSnapshotsOnly(),
       ),
     )
     .orderBy(asc(rankSnapshots.checkedAt));
@@ -90,6 +100,7 @@ export async function getConfigTrend(
         eq(rankCheckRuns.isSubsetRun, false),
         eq(rankSnapshots.device, device),
         gte(rankSnapshots.checkedAt, cutoffTimestamp(sinceDays)),
+        checkedSnapshotsOnly(),
       ),
     )
     .groupBy(rankSnapshots.runId, rankCheckRuns.startedAt)
@@ -132,6 +143,7 @@ export async function getPositionMatrix(
       and(
         inArray(rankSnapshots.runId, recentRunIds),
         eq(rankSnapshots.device, device),
+        checkedSnapshotsOnly(),
       ),
     )
     .orderBy(asc(rankCheckRuns.startedAt));
@@ -187,6 +199,8 @@ export async function getSnapshotsForConfig(
       url: rankSnapshots.url,
       serpFeatures: rankSnapshots.serpFeatures,
       checkedAt: rankSnapshots.checkedAt,
+      state: rankSnapshots.state,
+      failureReason: rankSnapshots.failureReason,
     })
     .from(rankSnapshots)
     .innerJoin(
@@ -263,6 +277,8 @@ export async function getEarliestSnapshotsForKeywords(
         url: rankSnapshots.url,
         serpFeatures: rankSnapshots.serpFeatures,
         checkedAt: rankSnapshots.checkedAt,
+        state: rankSnapshots.state,
+        failureReason: rankSnapshots.failureReason,
       })
       .from(rankSnapshots)
       .innerJoin(

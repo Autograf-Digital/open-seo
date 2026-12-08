@@ -27,10 +27,46 @@ export type RankCheckTriggerResult =
     };
 
 export interface RankTrackingDeviceResult {
+  /** null with state "checked" = checked, not found within the SERP depth. */
   position: number | null;
   previousPosition: number | null;
   rankingUrl: string | null;
   serpFeatures: string[];
+  /**
+   * JOB-command-165: "failed" = the provider could not check this device
+   * (position unknown, not "not ranked"); "not_checked" = no run has checked
+   * it.
+   */
+  state: "checked" | "failed" | "not_checked";
+  failureReason: string | null;
+  /** When this device result was checked; never borrowed from a run. */
+  checkedAt: string | null;
+}
+
+/** What the latest run covered (JOB-command-165). */
+export interface RankTrackingRunCoverage {
+  complete: boolean;
+  keywordsTotal: number;
+  keywordsChecked: number;
+  failedKeywords: Array<{
+    trackingKeywordId: string;
+    keyword: string;
+    device: "desktop" | "mobile";
+    reason: string;
+  }>;
+  /** Provider cost of billed failed calls; null when not recorded. */
+  billedFailureCostUsd: number | null;
+  /**
+   * The run's DataForSEO receipt from its settlement records: provider cost
+   * and calls, billed failures included. Null when the run recorded none.
+   * `final` once the run finished; before that it is a running total.
+   */
+  receipt: {
+    costUsd: number;
+    calls: number;
+    billedFailureCostUsd: number;
+    final: boolean;
+  } | null;
 }
 
 export interface RankTrackingRow {

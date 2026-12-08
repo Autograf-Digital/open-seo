@@ -26,6 +26,7 @@ import {
   estimateRankCheckCredits,
   rankCheckCostApprovalError,
 } from "@/shared/rank-tracking";
+import type { RankCheckFailedKeyword } from "@/shared/rank-tracking";
 import { isHostedServerAuthMode } from "@/server/lib/runtime-env";
 
 const SINGLE_ATTEMPT_STEP_CONFIG = {
@@ -158,15 +159,31 @@ async function finalizeRankCheckRun(input: {
   const nowIso = new Date().toISOString();
 
   // Snapshots were written incrementally by each batch step.
-  // Count from DB to get the authoritative keyword count.
+  // Count from DB to get the authoritative keyword count. A keyword counts as
+  // checked only when no device of it failed (JOB-command-165): failed rows
+  // are attempts, not results.
   const snapshots = await RankTrackingRepository.getSnapshotsForRun(
     input.runId,
   );
-  const keywordsChecked = new Set(snapshots.map((s) => s.trackingKeywordId))
-    .size;
+  const failedSnapshots = snapshots.filter((s) => s.state === "failed");
+  const failedIds = new Set(failedSnapshots.map((s) => s.trackingKeywordId));
+  const keywordsChecked = new Set(
+    snapshots
+      .filter(
+        (s) => s.state !== "failed" && !failedIds.has(s.trackingKeywordId),
+      )
+      .map((s) => s.trackingKeywordId),
+  ).size;
+  const failedKeywords: RankCheckFailedKeyword[] = failedSnapshots.map((s) => ({
+    trackingKeywordId: s.trackingKeywordId,
+    keyword: s.keyword,
+    device: s.device,
+    reason: s.failureReason ?? "Rank check failed",
+  }));
 
-  const keywordsTotal = run.keywordsTotal || keywordsChecked;
+  const keywordsTotal = run.keywordsTotal || keywordsChecked + failedIds.size;
   const incompleteCount = keywordsTotal - keywordsChecked;
+  const coverageComplete = incompleteCount <= 0 && failedKeywords.length === 0;
 
   // Batch steps record the first per-keyword rejection on the run as it
   // happens, so a failed run shows the vendor's reason rather than a count.
@@ -187,7 +204,12 @@ async function finalizeRankCheckRun(input: {
     keywordsChecked,
     completedAt: nowIso,
     errorMessage,
+    failedKeywords,
+    coverageComplete,
   });
+  // The run's DataForSEO receipt, set from its settlement records (a SET,
+  // not an increment, so a replayed finalize gives the same totals).
+  await RankTrackingRepository.refreshRunReceipt(input.runId);
 
   // Clear any previous skip reason on success. A failed run must not advance
   // lastCheckedAt — nothing was actually checked.
@@ -203,7 +225,7 @@ async function finalizeRankCheckRun(input: {
   // One-line summary per run so fallback rates are visible in Workers Logs.
   // Keys match the PostHog event properties for log/event correlation.
   const queueSummary = input.queueStats
-    ? ` queue_tasks=${input.queueStats.queueTasks} queue_collected=${input.queueStats.queueCollected} fallback_tasks=${input.queueStats.fallbackTasks} fallback_checked=${input.queueStats.fallbackChecked}`
+    ? ` queue_tasks=${input.queueStats.queueTasks} queue_collected=${input.queueStats.queueCollected} fallback_tasks=${input.queueStats.fallbackTasks} fallback_checked=${input.queueStats.fallbackChecked} not_retried=${input.queueStats.notRetried}`
     : "";
   // Error text can echo vendor/user content — keep it one line and bounded.
   const errorSummary = errorMessage
@@ -228,6 +250,7 @@ async function finalizeRankCheckRun(input: {
             queue_collected: input.queueStats.queueCollected,
             fallback_tasks: input.queueStats.fallbackTasks,
             fallback_checked: input.queueStats.fallbackChecked,
+            not_retried: input.queueStats.notRetried,
           }
         : {}),
     },

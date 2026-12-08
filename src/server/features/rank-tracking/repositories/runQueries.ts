@@ -31,10 +31,20 @@ export async function tryCreateRun(data: {
   return Boolean(inserted[0]);
 }
 
+/**
+ * Patch a run. Every field is SET. The run's provider receipt
+ * (providerCostUsd, providerCalls, billedFailureCostUsd) is not written here:
+ * refreshRunReceipt derives it from the run's settlement records, so a
+ * replayed batch cannot add its cost twice (JOB-command-165).
+ */
 export async function updateRun(
   runId: string,
-  data: Partial<InferInsertModel<typeof rankCheckRuns>>,
+  data: Omit<
+    Partial<InferInsertModel<typeof rankCheckRuns>>,
+    "providerCostUsd" | "providerCalls" | "billedFailureCostUsd"
+  >,
 ) {
+  if (Object.keys(data).length === 0) return;
   await db.update(rankCheckRuns).set(data).where(eq(rankCheckRuns.id, runId));
 }
 
