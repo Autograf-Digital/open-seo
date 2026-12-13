@@ -121,6 +121,10 @@ function hostOf(value: string | null | undefined): string | null {
   }
 }
 
+function isGoogleRedirect(url: string | null | undefined): boolean {
+  return /^https?:\/\/(?:www\.)?google\.(?:com|cat|[a-z]{2}|(?:com|co)\.[a-z]{2})\/goto\?/i.test(url ?? "");
+}
+
 /**
  * The site an organic result links to. Since about 28 Sep 2026 DataForSEO reports
  * Google's redirect wrapper for organic results (domain "google.com", url
@@ -130,10 +134,7 @@ function hostOf(value: string | null | undefined): string | null {
  */
 function organicHost(item: SerpLiveItem): string | null {
   const domain = item.domain?.toLowerCase().replace(/^www\./, "") ?? null;
-  const wrapped =
-    domain === "google.com" ||
-    /^https?:\/\/(www\.)?google\.[a-z.]+\/goto\?/i.test(item.url ?? "");
-  if (domain && !wrapped) return domain;
+  if (domain && !isGoogleRedirect(item.url)) return domain;
   return hostOf(item.breadcrumb) ?? hostOf(item.website_name) ?? null;
 }
 
@@ -147,7 +148,7 @@ function buildRankCheckResult(
     const host = organicHost(item);
     return host != null && (host === target || host.endsWith(`.${target}`));
   });
-  const wrappedUrl = organicMatch && /\/goto\?/.test(organicMatch.url ?? "");
+  const wrappedUrl = isGoogleRedirect(organicMatch?.url);
 
   return {
     keywordId: input.keywordId,

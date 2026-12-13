@@ -167,7 +167,11 @@ describe("rank check task queue", () => {
     expect(outcome).toEqual({ status: "pending" });
   });
 
-  it("parses a completed queued task into a rank check result", async () => {
+  it.each([
+    ["www.example.com", "example.com", "https://www.example.com/page", undefined],
+    ["google.com", "google.com", "https://google.com/intl/en/about/", undefined],
+    ["example.com", "example.com", "https://example.com/goto?item=3", "https://example.com"],
+  ] as const)("preserves the direct organic result %s at rank 3", async (domain, target, url, breadcrumb) => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       Response.json({
         status_code: 20000,
@@ -184,8 +188,9 @@ describe("rank check task queue", () => {
                     type: "organic",
                     rank_group: 3,
                     rank_absolute: 4,
-                    domain: "www.example.com",
-                    url: "https://www.example.com/page",
+                    domain,
+                    url,
+                    breadcrumb,
                   },
                 ],
               },
@@ -200,7 +205,7 @@ describe("rank check task queue", () => {
       taskId: "task-a",
       keywordId: "kw-1",
       keyword: "alpha",
-      targetDomain: "example.com",
+      targetDomain: target,
     });
 
     expect(outcome).toEqual({
@@ -209,7 +214,7 @@ describe("rank check task queue", () => {
         keywordId: "kw-1",
         keyword: "alpha",
         position: 3,
-        url: "https://www.example.com/page",
+        url,
         serpFeatures: ["organic"],
       },
     });
