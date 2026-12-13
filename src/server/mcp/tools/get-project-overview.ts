@@ -7,7 +7,7 @@ import {
 } from "@/server/mcp/output-schemas";
 import { withMcpProjectAuth } from "@/server/mcp/project-auth";
 import { projectIdSchema } from "@/server/mcp/schemas";
-import type { z } from "zod";
+import { z } from "zod";
 
 const inputSchema = { projectId: projectIdSchema } as const;
 
@@ -22,12 +22,14 @@ export const getProjectOverviewTool = {
     description:
       "Reads a project's stored dashboard summary: rank-tracking movement (tracked keywords, improved, declined, top 10, last check), the latest site audit (status, pages crawled, top issue types) and the most recent saved backlink snapshot (rank, backlinks, referring domains, new/lost, capturedAt, stale). Uses no credits — reads OpenSEO's database only and never refreshes the backlink snapshot. Sections are null when nothing has been stored yet.",
     inputSchema,
-    outputSchema: {
-      rank: looseObjectOutputSchema.nullable(),
-      audit: looseObjectOutputSchema.nullable(),
-      backlinks: looseObjectOutputSchema.nullable(),
-      ...optionalMetaOutputSchema,
-    },
+    outputSchema: z
+      .object({
+        rank: looseObjectOutputSchema.nullable(),
+        audit: looseObjectOutputSchema.nullable(),
+        backlinks: looseObjectOutputSchema.nullable(),
+        ...optionalMetaOutputSchema,
+      })
+      .passthrough(),
     annotations: {
       readOnlyHint: true,
       openWorldHint: false,
