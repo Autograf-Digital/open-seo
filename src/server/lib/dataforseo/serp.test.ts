@@ -167,11 +167,13 @@ describe("rank check task queue", () => {
     expect(outcome).toEqual({ status: "pending" });
   });
 
-  it.each([
-    ["www.example.com", "example.com", "https://www.example.com/page", undefined],
-    ["google.com", "google.com", "https://google.com/intl/en/about/", undefined],
-    ["example.com", "example.com", "https://example.com/goto?item=3", "https://example.com"],
-  ] as const)("preserves the direct organic result %s at rank 3", async (domain, target, url, breadcrumb) => {
+  const directUrls = [
+    "https://www.example.com/page",
+    "https://google.com/intl/en/about/",
+    "https://example.com/goto?item=3",
+  ];
+  it.each(directUrls)("preserves the direct result %s", async (url) => {
+    const { hostname, origin } = new URL(url);
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       Response.json({
         status_code: 20000,
@@ -188,9 +190,9 @@ describe("rank check task queue", () => {
                     type: "organic",
                     rank_group: 3,
                     rank_absolute: 4,
-                    domain,
+                    domain: hostname,
                     url,
-                    breadcrumb,
+                    breadcrumb: url.includes("/goto?") ? origin : undefined,
                   },
                 ],
               },
@@ -205,7 +207,7 @@ describe("rank check task queue", () => {
       taskId: "task-a",
       keywordId: "kw-1",
       keyword: "alpha",
-      targetDomain: target,
+      targetDomain: hostname.replace(/^www\./, ""),
     });
 
     expect(outcome).toEqual({

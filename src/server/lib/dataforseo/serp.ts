@@ -122,7 +122,9 @@ function hostOf(value: string | null | undefined): string | null {
 }
 
 function isGoogleRedirect(url: string | null | undefined): boolean {
-  return /^https?:\/\/(?:www\.)?google\.(?:com|cat|[a-z]{2}|(?:com|co)\.[a-z]{2})\/goto\?/i.test(url ?? "");
+  const redirect =
+    /^https?:\/\/(?:www\.)?google\.(?:com|cat|[a-z]{2}|(?:com|co)\.[a-z]{2})\/goto\?/i;
+  return redirect.test(url ?? "");
 }
 
 /**
